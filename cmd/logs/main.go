@@ -88,6 +88,11 @@ func runServe() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	// Refresh the cached S3 status in the background: /readyz must never wait on
+	// the tunnel, because an unreachable SeaweedFS is a state this service is
+	// designed to ride out (uploads spool, the shipper retries).
+	go srv.WatchS3(ctx, 30*time.Second)
+
 	errs := make(chan error, 2)
 	go func() {
 		slog.Info("serving uploads", "addr", public.Addr, "logs", cfg.LogsHost, "review", cfg.ReviewHost)

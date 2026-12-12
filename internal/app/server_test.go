@@ -796,8 +796,8 @@ func TestReadyzReportsDB(t *testing.T) {
 	if out.DB != "ok" {
 		t.Fatalf("db = %q", out.DB)
 	}
-	if out.S3 != "ok" {
-		t.Fatalf("s3 = %q (no client means nothing to check)", out.S3)
+	if out.S3 != "unknown" {
+		t.Fatalf("s3 = %q (no client, so the background check never ran)", out.S3)
 	}
 
 	e.st.statsErr = fmt.Errorf("down")
@@ -805,5 +805,34 @@ func TestReadyzReportsDB(t *testing.T) {
 	e.srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status with a broken db = %d, want 503", rec.Code)
+	}
+}
+
+// An object-store outage must not take the surface down: uploads keep spooling
+// and the shipper retries, so readiness has to stay 200 and must answer without
+// waiting for the tunnel.
+func TestReadyzIgnoresS3Outage(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.s3Mu.Lock()
+	e.srv.s3State = "error"
+	e.srv.s3Mu.Unlock()
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodGet, "http://logs.test/readyz", nil)
+	req.Host = "logs.test"
+	rec := httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("readyz took %s; it must not probe the object store inline", elapsed)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d with s3 down, want 200", rec.Code)
+	}
+	var out readyzResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.DB != "ok" || out.S3 != "error" {
+		t.Fatalf("db=%q s3=%q, want db=ok s3=error", out.DB, out.S3)
 	}
 }
