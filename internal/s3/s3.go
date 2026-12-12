@@ -16,6 +16,13 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+// normalizeEndpoint strips the trailing slash providers hand out (Cloudflare R2
+// does), because path-style addressing appends "/<bucket>/<key>" and
+// "//bucket/key" signs differently from "/bucket/key".
+func normalizeEndpoint(endpoint string) string {
+	return strings.TrimRight(endpoint, "/")
+}
+
 // Client is a bucket-bound S3 client.
 type Client struct {
 	api    *awss3.Client
@@ -28,6 +35,7 @@ func New(ctx context.Context, endpoint, region, accessKey, secretKey, bucket str
 	if endpoint == "" {
 		return nil, fmt.Errorf("s3: an endpoint is required")
 	}
+	endpoint = normalizeEndpoint(endpoint)
 	if bucket == "" {
 		return nil, fmt.Errorf("s3: a bucket is required")
 	}
