@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/2143-Labs/timestone-logs/internal/s3"
@@ -50,6 +51,10 @@ type Server struct {
 	oidc          *oidcProvider
 	log           *slog.Logger
 	now           func() time.Time
+
+	// Cached background S3 status, so a request never waits on the tunnel.
+	s3Mu    sync.RWMutex
+	s3State string
 }
 
 // NewServer builds the service, reading the secret files named by the config
@@ -265,11 +270,19 @@ type readyzResponse struct {
 
 // handleReadyz reports the DB (the hard dependency) and, best effort, S3.
 // 503 only when the database is unreachable: without it nothing can be stored.
+//
+// S3 is deliberately NOT probed here. An object-store outage is a normal state
+// this service is built for: uploads keep spooling to the PVC, the reviews page
+// keeps working, and the ship sidecar retries until SeaweedFS is back. Probing
+// it inline also made the probe exceed its deadline (a TCP connect to an
+// unreachable host blocks for the whole dial timeout while the kubelet gives a
+// probe one second), which marked a healthy pod NotReady and took the whole
+// surface down with it. The field reports the cached background check instead.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	out := readyzResponse{DB: "ok", S3: "ok"}
+	out := readyzResponse{DB: "ok", S3: s.s3Status()}
 	pending, shipped, err := s.st.Stats(ctx)
 	if err != nil {
 		out.DB = "error"
@@ -278,18 +291,55 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		out.Pending, out.Shipped24h = pending, shipped
 	}
 
-	if s.s3 != nil {
-		s3Ctx, cancelS3 := context.WithTimeout(r.Context(), 5*time.Second)
-		if err := s.s3.BucketOK(s3Ctx); err != nil {
-			out.S3 = "error"
-			s.log.Warn("readyz: s3 check failed", "error", err)
-		}
-		cancelS3()
-	}
-
 	w.Header().Set("Content-Type", "application/json")
 	if out.DB != "ok" {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// s3Status returns the cached result of the background bucket check: "ok",
+// "error", or "unknown" before the first check completes.
+func (s *Server) s3Status() string {
+	s.s3Mu.RLock()
+	defer s.s3Mu.RUnlock()
+	if s.s3State == "" {
+		return "unknown"
+	}
+	return s.s3State
+}
+
+// WatchS3 refreshes the cached bucket status until ctx is cancelled. It never
+// blocks a request, and it logs a state change once rather than every cycle.
+func (s *Server) WatchS3(ctx context.Context, every time.Duration) {
+	if s.s3 == nil {
+		return
+	}
+	check := func() {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		state, err := "ok", s.s3.BucketOK(cctx)
+		if err != nil {
+			state = "error"
+			s.log.Warn("s3 unreachable; uploads spool and ship retries", "error", err)
+		}
+		s.s3Mu.Lock()
+		changed := s.s3State != state
+		s.s3State = state
+		s.s3Mu.Unlock()
+		if changed && state == "ok" {
+			s.log.Info("s3 reachable again")
+		}
+	}
+	check()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			check()
+		}
+	}
 }

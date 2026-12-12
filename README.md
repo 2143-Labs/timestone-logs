@@ -150,9 +150,16 @@ shipper's log. Fix the tunnel or S3 first; the shipper drains the backlog and up
 backlog is genuinely large, raise the PVC size and `MAX_SPOOL_BYTES` together — the defaults (1 GiB
 of a 5 GiB volume) leave room for the rest of the tenant quota.
 
-**S3 down / tunnel down.** `/readyz` reports `"s3":"error"` but stays 200 as long as the database is
-up; uploads keep landing in the spool. The shipper retries with exponential backoff from 5 s to
-5 min, 12 attempts per row. A row that exhausts them becomes `failed` and keeps its spool file.
+**S3 down / tunnel down.** This is a normal state, not an outage of the service: uploads keep
+landing in the spool, the review page keeps working, and the shipper retries with exponential
+backoff from 5 s to 5 min, 12 attempts per row. `/readyz` reports `"s3":"error"` and stays **200**
+as long as the database is up.
+
+The S3 status is a cached background check (every 30 s), never an inline probe. That is deliberate:
+a `HeadBucket` against an unreachable host blocks for the whole TCP dial timeout, the kubelet gives
+a probe one second, and the result was a healthy pod marked NotReady — the whole surface 503ing
+because a *dependency* was away, which is the opposite of what the spool exists for. A row that
+exhausts its attempts becomes `failed` and keeps its spool file.
 
 **Requeueing a `failed` row** once the cause is fixed (there is no UI for it):
 
