@@ -30,6 +30,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: docker/setup-buildx-action@v4
+      # Two tags for one image. The full sha is the immutable handle; the seven
+      # characters are what the platform's image bumper writes into the tenant
+      # manifest (platform/image-bumper/bump.sh derives sha7 from main and waits
+      # for refs/tags/build-<sha7>). Publishing only the full sha would let the
+      # bumper point the tenant at a tag that does not exist.
+      - id: tags
+        run: |
+          set -euo pipefail
+          echo "full=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
       # Log in to OpenBao with this job's GitHub OIDC token, read the push
       # credentials from kv/registry, and log Docker in. Each role accepts one
       # repository and one subject: main for a push, pull_request for a PR.
@@ -60,7 +70,9 @@ jobs:
           provenance: false
           sbom: false
           push: true
-          tags: registry.timestone.cloud.2143.me/timestone-logs:${{ env.SHA }}
+          tags: |
+            registry.timestone.cloud.2143.me/timestone-logs:${{ steps.tags.outputs.full }}
+            registry.timestone.cloud.2143.me/timestone-logs:${{ steps.tags.outputs.short }}
       - name: tag the build
         if: github.event_name == 'push'
         run: |
