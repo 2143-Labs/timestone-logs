@@ -81,6 +81,20 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// forwardedIP is the client address as the ingress saw it. It is nil when
+// X-Forwarded-For is absent, and the row stores NULL in that case.
+func forwardedIP(r *http.Request) *string {
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return nil
+	}
+	first := strings.TrimSpace(strings.Split(xff, ",")[0])
+	if first == "" {
+		return nil
+	}
+	return &first
+}
+
 // cleanName is the spool/object base name: the base name with anything outside
 // [A-Za-z0-9._-] replaced, cut to 96 characters.
 func cleanName(name string) string {

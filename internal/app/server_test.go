@@ -319,7 +319,8 @@ func (e *testEnv) sendUpload(t *testing.T, o uploadOpts) *httptest.ResponseRecor
 	req.Header.Set("X-Timestone-Size", fmt.Sprint(size))
 	req.Header.Set("X-Timestone-Name", url.PathEscape(o.name))
 	req.Header.Set("X-Timestone-Signature", base64.StdEncoding.EncodeToString(mac))
-	req.RemoteAddr = "203.0.113.9:5555"
+	req.RemoteAddr = "10.0.0.5:5555"
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
@@ -454,6 +455,22 @@ func TestReusedNonce(t *testing.T) {
 	}
 }
 
+func TestRemoteIPIsNullWithoutForwardedFor(t *testing.T) {
+	e := newTestEnv(t, nil)
+	o := uploadOpts{name: "payload.exe", body: []byte("MZ")}
+	req := uploadReq(t, e, o, o.body)
+	req.Header.Del("X-Forwarded-For")
+	rec := httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415", rec.Code)
+	}
+	rejected := e.st.byStatus("rejected")
+	if len(rejected) != 1 || rejected[0].RemoteIP != nil {
+		t.Fatalf("remote_ip = %v, want NULL", rejected[0].RemoteIP)
+	}
+}
+
 func TestBadName(t *testing.T) {
 	e := newTestEnv(t, nil)
 	rec := e.sendUpload(t, uploadOpts{name: "payload.exe", body: []byte("MZ")})
@@ -550,7 +567,8 @@ func uploadReq(t *testing.T, e *testEnv, o uploadOpts, alt []byte) *http.Request
 	req.Header.Set("X-Timestone-Size", fmt.Sprint(len(o.body)))
 	req.Header.Set("X-Timestone-Name", url.PathEscape(o.name))
 	req.Header.Set("X-Timestone-Signature", base64.StdEncoding.EncodeToString(mac))
-	req.RemoteAddr = "203.0.113.9:5555"
+	req.RemoteAddr = "10.0.0.5:5555"
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	return req
 }
 

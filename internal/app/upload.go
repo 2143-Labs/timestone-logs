@@ -71,7 +71,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	rec := store.Rec{
 		ID:         id,
 		ReceivedAt: now,
-		RemoteIP:   strPtr(ip),
+		RemoteIP:   forwardedIP(r),
 		Status:     "rejected",
 	}
 
