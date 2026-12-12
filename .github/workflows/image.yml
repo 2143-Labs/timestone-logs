@@ -1,0 +1,69 @@
+# Builds the logs image for every push to main and every same-repo PR, pushing
+# by full sha. On main it also tags build-<sha7>, which is the tag the tenant
+# manifest pins.
+name: image
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: write
+  id-token: write
+concurrency:
+  group: "image-${{ github.ref }}"
+  cancel-in-progress: false
+jobs:
+  image:
+    # A fork has no write token and cannot mint an OpenBao token.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    env:
+      # On a PR, build and tag the head commit, not the merge commit.
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Two roles: a PR mints a token with subject ...:pull_request, a push to
+      # main with ...:ref:refs/heads/main, and a role may bind only one. Same
+      # split as tenant-ewan's demo-pr / demo-main.
+      ROLE: ${{ github.event_name == 'pull_request' && 'timestone-logs-pr' || 'timestone-logs-main' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: docker/setup-buildx-action@v4
+      # Log in to OpenBao with this job's GitHub OIDC token, read the push
+      # credentials from kv/registry, and log Docker in. Each role accepts one
+      # repository and one subject: main for a push, pull_request for a PR.
+      - name: registry-login
+        env:
+          BAO: https://bao.cloud.2143.me/v1/t-timestone
+          ROLE: ${{ env.ROLE }}
+          AUD: https://bao.cloud.2143.me
+        run: |
+          set -euo pipefail
+          jwt=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -r .value)
+          echo "::add-mask::$jwt"
+          tok=$(jq -n --arg role "$ROLE" --arg jwt "$jwt" '{role: $role, jwt: $jwt}' |
+            curl -sSf -X POST --data @- "$BAO/auth/github-actions/login" | jq -r .auth.client_token)
+          echo "::add-mask::$tok"
+          reg=$(curl -sSf -H "X-Vault-Token: $tok" "$BAO/kv/data/registry")
+          pass=$(jq -r .data.data.pushPassword <<<"$reg")
+          echo "::add-mask::$pass"
+          docker login "$(jq -r .data.data.registry <<<"$reg")" \
+            -u "$(jq -r .data.data.pushUser <<<"$reg")" --password-stdin <<<"$pass"
+          curl -sSf -X POST -H "X-Vault-Token: $tok" "$BAO/auth/token/revoke-self" >/dev/null
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          # A single-arch tag; the extra index blobs would only slow the pull.
+          provenance: false
+          sbom: false
+          push: true
+          tags: registry.timestone.cloud.2143.me/timestone-logs:${{ env.SHA }}
+      - name: tag the build
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          git tag "build-${SHA:0:7}"
+          git push origin "refs/tags/build-${SHA:0:7}"
