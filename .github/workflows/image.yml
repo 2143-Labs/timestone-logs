@@ -21,15 +21,18 @@ jobs:
     env:
       # On a PR, build and tag the head commit, not the merge commit.
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ROLE: timestone-logs-main
+      # Two roles: a PR mints a token with subject ...:pull_request, a push to
+      # main with ...:ref:refs/heads/main, and a role may bind only one. Same
+      # split as tenant-ewan's demo-pr / demo-main.
+      ROLE: ${{ github.event_name == 'pull_request' && 'timestone-logs-pr' || 'timestone-logs-main' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: docker/setup-buildx-action@v4
       # Log in to OpenBao with this job's GitHub OIDC token, read the push
-      # credentials from kv/registry, and log Docker in. The role accepts only
-      # this repository's main branch.
+      # credentials from kv/registry, and log Docker in. Each role accepts one
+      # repository and one subject: main for a push, pull_request for a PR.
       - name: registry-login
         env:
           BAO: https://bao.cloud.2143.me/v1/t-timestone
