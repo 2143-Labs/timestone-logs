@@ -33,6 +33,9 @@ type Config struct {
 	RetryBase   time.Duration
 	RetryMax    time.Duration
 	MaxAttempts int
+	// AttemptTimeout bounds one blob transfer (PUT + HEAD). A blackholed
+	// endpoint must cost one deadline, not the kernel's connect timeout.
+	AttemptTimeout time.Duration
 
 	HTTP   *http.Client
 	Logger *slog.Logger
@@ -72,6 +75,11 @@ func New(cfg Config) (*Shipper, error) {
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 12
+	}
+	if cfg.AttemptTimeout <= 0 {
+		// Well under the kernel's connect timeout, and generous for a 33 MiB
+		// blob over the tunnel.
+		cfg.AttemptTimeout = 45 * time.Second
 	}
 	if cfg.HTTP == nil {
 		cfg.HTTP = &http.Client{Timeout: 60 * time.Second}
@@ -239,10 +247,16 @@ func (s *Shipper) ship(ctx context.Context, it pendingItem) error {
 	}
 
 	key := s3.ObjectKey(it.ReceivedAt, it.Name)
-	if err := s.cfg.S3.Put(ctx, key, bytes.NewReader(blob), size); err != nil {
+	// Bound the transfer. Without a deadline a blackholed endpoint (a dropped
+	// tunnel, a firewall that swallows SYNs) blocks the whole loop for the
+	// kernel's connect timeout — two minutes per attempt, during which no other
+	// row ships and `attempts` never moves. One attempt, one deadline.
+	putCtx, cancelPut := context.WithTimeout(ctx, s.cfg.AttemptTimeout)
+	defer cancelPut()
+	if err := s.cfg.S3.Put(putCtx, key, bytes.NewReader(blob), size); err != nil {
 		return err
 	}
-	stored, err := s.cfg.S3.Head(ctx, key)
+	stored, err := s.cfg.S3.Head(putCtx, key)
 	if err != nil {
 		return err
 	}
