@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -39,114 +38,189 @@ func (c *testClock) now() time.Time {
 // --- fake store -----------------------------------------------------------
 
 type fakeStore struct {
-	mu        sync.Mutex
-	rows      map[string]store.Rec
-	order     []string
-	insertErr error
-	statsErr  error
+	mu       sync.Mutex
+	objs     map[string]store.Object
+	crash    map[string]store.CrashFacts
+	session  map[string]store.SessionFacts
+	analyses []store.Analysis
+	statsErr error
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{rows: make(map[string]store.Rec)}
+	return &fakeStore{
+		objs:    make(map[string]store.Object),
+		crash:   make(map[string]store.CrashFacts),
+		session: make(map[string]store.SessionFacts),
+	}
 }
 
-func (f *fakeStore) Insert(ctx context.Context, r store.Rec) error {
-	if f.insertErr != nil {
-		return f.insertErr
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.rows[r.ID]; ok {
-		return fmt.Errorf("fakeStore: duplicate id %s", r.ID)
-	}
-	f.rows[r.ID] = r
-	f.order = append(f.order, r.ID)
-	return nil
-}
+func (f *fakeStore) Migrate(ctx context.Context) error { return nil }
 
-func (f *fakeStore) MarkShipped(ctx context.Context, id, key string) error {
+func (f *fakeStore) UpsertObject(ctx context.Context, o store.Object) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return store.ErrNotFound
-	}
-	now := time.Now().UTC()
-	r.Status, r.ObjectKey, r.ShippedAt = "shipped", &key, &now
-	f.rows[id] = r
-	return nil
-}
-
-func (f *fakeStore) MarkFailed(ctx context.Context, id, errMsg string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return store.ErrNotFound
-	}
-	r.Attempts++
-	r.LastError = &errMsg
-	if r.Attempts >= store.MaxAttempts {
-		r.Status = "failed"
-	}
-	f.rows[id] = r
-	return nil
-}
-
-func (f *fakeStore) Pending(ctx context.Context, limit int) ([]store.Rec, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []store.Rec
-	for _, id := range f.order {
-		if r := f.rows[id]; r.Status == "spooled" {
-			out = append(out, r)
+	for id, old := range f.objs {
+		if old.Bucket == o.Bucket && old.Key == o.Key {
+			if old.ETag != o.ETag {
+				old.Status, old.Attempts = "new", 0
+			}
+			old.ETag, old.SizeBytes, old.LastModified = o.ETag, o.SizeBytes, o.LastModified
+			f.objs[id] = old
+			return id, false, nil
 		}
 	}
-	return out, nil
-}
-
-func (f *fakeStore) Get(ctx context.Context, id string) (store.Rec, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return store.Rec{}, store.ErrNotFound
+	if o.ID == "" {
+		o.ID = fmt.Sprintf("00000000-0000-4000-8000-%012d", len(f.objs)+1)
 	}
-	return r, nil
+	if o.Status == "" {
+		o.Status = "new"
+	}
+	f.objs[o.ID] = o
+	return o.ID, true, nil
 }
 
-func (f *fakeStore) List(ctx context.Context, before time.Time, limit int) ([]store.Rec, error) {
+func (f *fakeStore) Due(ctx context.Context, limit int) ([]store.Object, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []store.Rec
-	for _, id := range f.order {
-		if r := f.rows[id]; r.ReceivedAt.Before(before) {
-			out = append(out, r)
+	var out []store.Object
+	for _, o := range f.objs {
+		if o.Status != "parsed" && o.Attempts < store.MaxAttempts {
+			out = append(out, o)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ReceivedAt.After(out[j].ReceivedAt) })
+	sort.Slice(out, func(i, j int) bool { return out[i].LastModified.Before(out[j].LastModified) })
 	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
 }
 
-func (f *fakeStore) Stats(ctx context.Context) (int, int, error) {
+func (f *fakeStore) set(id string, fn func(*store.Object)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objs[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	fn(&o)
+	f.objs[id] = o
+	return nil
+}
+
+func (f *fakeStore) MarkParsed(ctx context.Context, id string) error {
+	return f.set(id, func(o *store.Object) { o.Status, o.LastError = "parsed", nil })
+}
+
+func (f *fakeStore) MarkFailed(ctx context.Context, id, msg string) error {
+	return f.set(id, func(o *store.Object) { o.Status, o.LastError = "failed", &msg; o.Attempts++ })
+}
+
+func (f *fakeStore) SaveCrashFacts(ctx context.Context, c store.CrashFacts) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.crash[c.ObjectID] = c
+	return nil
+}
+
+func (f *fakeStore) SaveSessionFacts(ctx context.Context, sf store.SessionFacts) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.session[sf.ObjectID] = sf
+	return nil
+}
+
+func (f *fakeStore) SaveAnalysis(ctx context.Context, a store.Analysis) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.analyses = append(f.analyses, a)
+	return nil
+}
+
+func (f *fakeStore) ListObjects(ctx context.Context, flt store.Filter) ([]store.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	before := flt.Before
+	if before.IsZero() {
+		before = time.Now().Add(24 * time.Hour)
+	}
+	limit := flt.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	var out []store.Object
+	for _, o := range f.objs {
+		if !o.LastModified.Before(before) ||
+			(flt.Kind != "" && o.Kind != flt.Kind) ||
+			(flt.InstallID != "" && o.InstallID != flt.InstallID) ||
+			(flt.Version != "" && o.VersionKey != flt.Version) ||
+			(flt.Status != "" && o.Status != flt.Status) ||
+			(!flt.Day.IsZero() && !o.Day.Equal(flt.Day)) {
+			continue
+		}
+		out = append(out, o)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastModified.After(out[j].LastModified) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeStore) GetObject(ctx context.Context, id string) (store.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.objs[id]
+	if !ok {
+		return store.Object{}, store.ErrNotFound
+	}
+	return o, nil
+}
+
+func (f *fakeStore) GetCrashFacts(ctx context.Context, id string) (store.CrashFacts, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.crash[id]
+	return c, ok, nil
+}
+
+func (f *fakeStore) GetSessionFacts(ctx context.Context, id string) (store.SessionFacts, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sf, ok := f.session[id]
+	return sf, ok, nil
+}
+
+func (f *fakeStore) Stats(ctx context.Context) (store.Stats, error) {
 	if f.statsErr != nil {
-		return 0, 0, f.statsErr
+		return store.Stats{}, f.statsErr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	pending, shipped := 0, 0
-	for _, r := range f.rows {
-		switch r.Status {
-		case "spooled":
-			pending++
-		case "shipped":
-			shipped++
+	var st store.Stats
+	for _, o := range f.objs {
+		st.Objects++
+		switch o.Status {
+		case "parsed":
+			st.Parsed++
+		case "failed":
+			st.Failed++
 		}
 	}
-	return pending, shipped, nil
+	return st, nil
+}
+
+// seed stores an object as the loader would have indexed it.
+func (f *fakeStore) seed(t *testing.T, o store.Object) store.Object {
+	t.Helper()
+	if o.Bucket == "" {
+		o.Bucket = "timestone-logs"
+	}
+	id, _, err := f.UpsertObject(context.Background(), o)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	o.ID = id
+	return o
 }
 
 // --- test environment -----------------------------------------------------
@@ -228,15 +302,12 @@ func TestHealthzIgnoresHost(t *testing.T) {
 
 func TestReviewListsRows(t *testing.T) {
 	e := newTestEnv(t, nil)
-	name, size := "listed.log", int64(1)
-	if err := e.st.Insert(context.Background(), store.Rec{
-		ID: "6f1c2d3e-0000-4000-8000-000000000001", ReceivedAt: e.clock.now(),
-		Filename: &name, SizeBytes: &size, Status: "spooled",
-	}); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	before := e.clock.now().Add(time.Hour).Format(time.RFC3339)
-	req := httptest.NewRequest(http.MethodGet, "http://review.test/?before="+url.QueryEscape(before), nil)
+	lm := e.clock.now()
+	day := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	e.st.seed(t, store.Object{Key: "crash/0.6.100/2026-12-13/a-1.log.gz", Kind: "crash", Day: day, LastModified: lm, Status: "parsed", SizeBytes: 2048})
+	e.st.seed(t, store.Object{Key: "log/0.6.100/2026-12-13/b-2.log", Kind: "log", Day: day, LastModified: lm.Add(time.Second), Status: "new", SizeBytes: 10})
+
+	req := httptest.NewRequest(http.MethodGet, "http://review.test/", nil)
 	req.Host = "review.test"
 	req.AddCookie(e.srv.sessionCookie("user-1"))
 	rec := httptest.NewRecorder()
@@ -244,8 +315,11 @@ func TestReviewListsRows(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "listed.log") || !strings.Contains(rec.Body.String(), "spooled") {
-		t.Fatalf("page does not list the upload:\n%s", rec.Body.String())
+	body := rec.Body.String()
+	for _, want := range []string{"crash/0.6.100/2026-12-13/a-1.log.gz", "log/0.6.100/2026-12-13/b-2.log", "parsed", "2.0 KiB"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("page lacks %q:\n%s", want, body)
+		}
 	}
 }
 
@@ -253,8 +327,9 @@ func TestReviewListsRows(t *testing.T) {
 
 func TestReadyzReportsDB(t *testing.T) {
 	e := newTestEnv(t, nil)
-	req := httptest.NewRequest(http.MethodGet, "http://logs.test/readyz", nil)
-	req.Host = "logs.test"
+	e.st.seed(t, store.Object{Key: "crash/x", Kind: "crash", LastModified: e.clock.now(), Status: "parsed"})
+	req := httptest.NewRequest(http.MethodGet, "http://anything.test/readyz", nil)
+	req.Host = "anything.test"
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -264,8 +339,8 @@ func TestReadyzReportsDB(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.DB != "ok" {
-		t.Fatalf("db = %q", out.DB)
+	if out.DB != "ok" || out.Objects != 1 || out.Parsed != 1 || out.Failed != 0 {
+		t.Fatalf("readyz = %+v, want db=ok objects=1 parsed=1 failed=0", out)
 	}
 	if out.S3 != "unknown" {
 		t.Fatalf("s3 = %q (no client, so the background check never ran)", out.S3)
@@ -279,9 +354,9 @@ func TestReadyzReportsDB(t *testing.T) {
 	}
 }
 
-// An object-store outage must not take the surface down: uploads keep spooling
-// and the shipper retries, so readiness has to stay 200 and must answer without
-// waiting for the tunnel.
+// An object-store outage must not take the surface down: only the raw-body
+// links break, so readiness has to stay 200 and must answer without waiting on
+// the bucket.
 func TestReadyzIgnoresS3Outage(t *testing.T) {
 	e := newTestEnv(t, nil)
 	e.srv.s3Mu.Lock()
@@ -289,8 +364,8 @@ func TestReadyzIgnoresS3Outage(t *testing.T) {
 	e.srv.s3Mu.Unlock()
 
 	start := time.Now()
-	req := httptest.NewRequest(http.MethodGet, "http://logs.test/readyz", nil)
-	req.Host = "logs.test"
+	req := httptest.NewRequest(http.MethodGet, "http://anything.test/readyz", nil)
+	req.Host = "anything.test"
 	rec := httptest.NewRecorder()
 	e.srv.Handler().ServeHTTP(rec, req)
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {

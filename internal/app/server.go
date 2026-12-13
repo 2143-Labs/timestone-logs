@@ -41,7 +41,7 @@ type Server struct {
 	log        *slog.Logger
 	now        func() time.Time
 
-	// Cached background S3 status, so a request never waits on the tunnel.
+	// Cached background S3 status, so a request never waits on the bucket.
 	s3Mu    sync.RWMutex
 	s3State string
 }
@@ -128,7 +128,6 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.HandleFunc("GET /", reviewHost(s.handleReview))
-	mux.HandleFunc("GET /file/{id}", reviewHost(s.handleFile))
 	mux.HandleFunc("GET /auth/login", reviewHost(s.handleLogin))
 	mux.HandleFunc("GET /auth/callback", reviewHost(s.handleCallback))
 	mux.HandleFunc("POST /auth/logout", reviewHost(s.handleLogout))
@@ -156,33 +155,32 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 type readyzResponse struct {
-	DB         string `json:"db"`
-	S3         string `json:"s3"`
-	Pending    int    `json:"pending"`
-	Shipped24h int    `json:"shipped24h"`
+	DB      string `json:"db"`
+	S3      string `json:"s3"`
+	Objects int    `json:"objects"`
+	Parsed  int    `json:"parsed"`
+	Failed  int    `json:"failed"`
 }
 
 // handleReadyz reports the DB (the hard dependency) and, best effort, S3.
-// 503 only when the database is unreachable: without it nothing can be stored.
+// 503 only when the database is unreachable: without it there is nothing to
+// list.
 //
-// S3 is deliberately NOT probed here. An object-store outage is a normal state
-// this service is built for: uploads keep spooling to the PVC, the reviews page
-// keeps working, and the ship sidecar retries until SeaweedFS is back. Probing
-// it inline also made the probe exceed its deadline (a TCP connect to an
-// unreachable host blocks for the whole dial timeout while the kubelet gives a
-// probe one second), which marked a healthy pod NotReady and took the whole
-// surface down with it. The field reports the cached background check instead.
+// S3 is deliberately NOT probed here. An R2 outage only breaks the raw-body
+// links, and an inline probe can outlast the kubelet's one-second deadline,
+// which would mark a healthy pod NotReady. The field reports the cached
+// background check instead.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
 	out := readyzResponse{DB: "ok", S3: s.s3Status()}
-	pending, shipped, err := s.st.Stats(ctx)
+	st, err := s.st.Stats(ctx)
 	if err != nil {
 		out.DB = "error"
 		s.log.Warn("readyz: database check failed", "error", err)
 	} else {
-		out.Pending, out.Shipped24h = pending, shipped
+		out.Objects, out.Parsed, out.Failed = st.Objects, st.Parsed, st.Failed
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -215,7 +213,7 @@ func (s *Server) WatchS3(ctx context.Context, every time.Duration) {
 		state, err := "ok", s.s3.BucketOK(cctx)
 		if err != nil {
 			state = "error"
-			s.log.Warn("s3 unreachable; uploads spool and ship retries", "error", err)
+			s.log.Warn("s3 unreachable; raw bodies unavailable", "error", err)
 		}
 		s.s3Mu.Lock()
 		changed := s.s3State != state

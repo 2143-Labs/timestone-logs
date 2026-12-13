@@ -1,53 +1,90 @@
-// Package store holds the upload metadata: one row per accepted or rejected
-// upload, in Postgres (CNPG in the tenant slice).
+// Package store indexes the crash and session logs that upstream's Worker
+// writes to R2: one row per object, the facts parsed from its body and the
+// analyses run over it, in Postgres (CNPG in the tenant slice).
 package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// MaxAttempts is the number of failed shipping attempts after which a row is
-// marked failed instead of staying pending. The shipper retries 12 times; the
-// server turns the twelfth failed ack into status='failed'.
-const MaxAttempts = 12
+// MaxAttempts is the number of failed processing attempts after which an
+// object is no longer due. Requeue by hand: see LOGS.md.
+const MaxAttempts = 5
 
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
-// Rec is one uploads row. Filename, SizeBytes, Sha256 and KeyID are pointers
-// because a rejection can be recorded before any of them is known.
-type Rec struct {
-	ID           string
-	ReceivedAt   time.Time
-	Filename     *string
-	SizeBytes    *int64
-	Sha256       *string
-	KeyID        *string
-	RemoteIP     *string
-	Meta         []byte
-	Status       string
-	RejectReason *string
-	ObjectKey    *string
-	Attempts     int
-	LastError    *string
-	ShippedAt    *time.Time
+// Object is one R2 object under crash/ or log/.
+type Object struct {
+	ID, Bucket, Key, ETag       string
+	Kind, VersionKey, InstallID string // from the key; Kind is "crash" or "log"
+	Day                         time.Time
+	SizeBytes                   int64
+	LastModified, FirstSeen     time.Time
+	Gzip                        bool   // the Worker names a gzipped body .log.gz
+	Status                      string // "new" | "parsed" | "failed"
+	Attempts                    int
+	LastError                   *string
 }
 
-// Store is the persistence interface. The server holds one; tests use a fake.
+// CrashFacts is what the loader extracts from a crash body.
+type CrashFacts struct {
+	ObjectID, VersionBody, Commit, Reason, Code, Module string
+	ModuleOffset                                        int64
+	Backtrace                                           []string
+	Registers                                           map[string]string
+	LoadedCharacters                                    string
+}
+
+// SessionFacts is what the loader extracts from a session log.
+type SessionFacts struct {
+	ObjectID, VersionBody, WindowsBuild, CPU, PowerSource string
+	LogicalCores, MemoryMB, LineCount                     int
+	StartedAt                                             *time.Time
+	ErrorLines                                            []string
+}
+
+// Analysis is one analyzer's output for one object.
+type Analysis struct {
+	ObjectID, Analyzer, AnalyzerVersion string
+	Output                              []byte // JSON
+	Score                               float64
+}
+
+// Filter narrows ListObjects. Zero fields match everything.
+type Filter struct {
+	Kind, InstallID, Version, Status string
+	Day                              time.Time // zero = any
+	Before                           time.Time // zero = now; pages by last_modified
+	Limit                            int       // 0 = 200
+}
+
+// Stats doubles as the database health check for /readyz.
+type Stats struct{ Objects, Parsed, Failed int }
+
+// Store is the persistence interface. Both binaries hold one; tests use a fake.
 type Store interface {
-	Insert(ctx context.Context, r Rec) error
-	MarkShipped(ctx context.Context, id string, key string) error
-	MarkFailed(ctx context.Context, id, errMsg string) error
-	Pending(ctx context.Context, limit int) ([]Rec, error)
-	Get(ctx context.Context, id string) (Rec, error)
-	List(ctx context.Context, before time.Time, limit int) ([]Rec, error)
-	Stats(ctx context.Context) (pending int, shipped24h int, err error)
+	Migrate(ctx context.Context) error
+	UpsertObject(ctx context.Context, o Object) (id string, created bool, err error)
+	Due(ctx context.Context, limit int) ([]Object, error)
+	MarkParsed(ctx context.Context, id string) error
+	MarkFailed(ctx context.Context, id, msg string) error
+	SaveCrashFacts(ctx context.Context, f CrashFacts) error
+	SaveSessionFacts(ctx context.Context, f SessionFacts) error
+	SaveAnalysis(ctx context.Context, a Analysis) error
+	ListObjects(ctx context.Context, f Filter) ([]Object, error)
+	GetObject(ctx context.Context, id string) (Object, error) // ErrNotFound when absent
+	GetCrashFacts(ctx context.Context, id string) (CrashFacts, bool, error)
+	GetSessionFacts(ctx context.Context, id string) (SessionFacts, bool, error)
+	Stats(ctx context.Context) (Stats, error)
 }
 
 // PGStore is the Postgres implementation.
@@ -73,165 +110,357 @@ func NewPG(ctx context.Context, dsn string) (*PGStore, error) {
 // Close releases the pool.
 func (s *PGStore) Close() { s.pool.Close() }
 
+// migrateLock serialises Migrate across logreview and logloader starting at
+// the same moment.
+const migrateLock = 7311
+
+// schema drops the uploads table of the retired HMAC upload path, then creates
+// the index. Every statement is idempotent, so it runs on every start.
 const schema = `
-CREATE TABLE IF NOT EXISTS uploads (
-  id uuid PRIMARY KEY, received_at timestamptz NOT NULL DEFAULT now(),
-  filename text, size_bytes bigint, sha256 text, key_id text, remote_ip inet, meta jsonb,
-  status text NOT NULL DEFAULT 'spooled',
-  reject_reason text,
-  object_key text, attempts int NOT NULL DEFAULT 0, last_error text, shipped_at timestamptz);
-CREATE INDEX IF NOT EXISTS uploads_received_at_idx ON uploads (received_at DESC);
+DROP TABLE IF EXISTS uploads;
+
+CREATE TABLE IF NOT EXISTS objects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket text NOT NULL, key text NOT NULL, etag text NOT NULL DEFAULT '',
+  kind text NOT NULL CHECK (kind IN ('crash','log')),
+  version_key text NOT NULL DEFAULT '', install_id text NOT NULL DEFAULT '',
+  day date NOT NULL, size_bytes bigint NOT NULL DEFAULT 0,
+  last_modified timestamptz NOT NULL, first_seen timestamptz NOT NULL DEFAULT now(),
+  gzip boolean NOT NULL DEFAULT false,
+  status text NOT NULL DEFAULT 'new' CHECK (status IN ('new','parsed','failed')),
+  attempts int NOT NULL DEFAULT 0, last_error text,
+  UNIQUE (bucket, key));
+CREATE INDEX IF NOT EXISTS objects_lm_idx ON objects (last_modified DESC);
+CREATE INDEX IF NOT EXISTS objects_due_idx ON objects (status, last_modified) WHERE status <> 'parsed';
+
+CREATE TABLE IF NOT EXISTS crash_facts (
+  object_id uuid PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  version_body text NOT NULL DEFAULT '', commit text NOT NULL DEFAULT '',
+  reason text NOT NULL DEFAULT '', code text NOT NULL DEFAULT '',
+  module text NOT NULL DEFAULT '', module_offset bigint NOT NULL DEFAULT 0,
+  backtrace jsonb NOT NULL DEFAULT '[]', registers jsonb NOT NULL DEFAULT '{}',
+  loaded_characters text NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS crash_sig_idx ON crash_facts (module, module_offset);
+
+CREATE TABLE IF NOT EXISTS session_facts (
+  object_id uuid PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  version_body text NOT NULL DEFAULT '', windows_build text NOT NULL DEFAULT '',
+  cpu text NOT NULL DEFAULT '', logical_cores int NOT NULL DEFAULT 0,
+  memory_mb int NOT NULL DEFAULT 0, power_source text NOT NULL DEFAULT '',
+  started_at timestamptz, line_count int NOT NULL DEFAULT 0,
+  error_lines jsonb NOT NULL DEFAULT '[]');
+
+CREATE TABLE IF NOT EXISTS analyses (
+  object_id uuid NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+  analyzer text NOT NULL, analyzer_version text NOT NULL,
+  output jsonb NOT NULL DEFAULT '{}', score double precision NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (object_id, analyzer, analyzer_version));
 `
 
-// Migrate creates the schema. It is safe to run on every start.
+// Migrate creates the schema under an advisory lock, in one transaction.
 func (s *PGStore) Migrate(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, schema); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrateLock); err != nil {
+		return fmt.Errorf("store: migrate lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: migrate commit: %w", err)
 	}
 	return nil
 }
 
-// cols is the select list, with id and inet rendered as text so both scan into
-// plain Go strings.
-const cols = `id::text, received_at, filename, size_bytes, sha256, key_id, remote_ip::text,
-	meta, status, reject_reason, object_key, attempts, last_error, shipped_at`
+// objCols is the select list, with id rendered as text so it scans into a
+// plain Go string.
+const objCols = `id::text, bucket, key, etag, kind, version_key, install_id, day, size_bytes,
+	last_modified, first_seen, gzip, status, attempts, last_error`
 
 type scanner interface {
 	Scan(dest ...any) error
 }
 
-func scanRec(row scanner) (Rec, error) {
-	var r Rec
-	var meta []byte
-	err := row.Scan(&r.ID, &r.ReceivedAt, &r.Filename, &r.SizeBytes, &r.Sha256, &r.KeyID,
-		&r.RemoteIP, &meta, &r.Status, &r.RejectReason, &r.ObjectKey, &r.Attempts,
-		&r.LastError, &r.ShippedAt)
-	if err != nil {
-		return Rec{}, err
-	}
-	r.Meta = meta
-	return r, nil
+func scanObject(row scanner) (Object, error) {
+	var o Object
+	err := row.Scan(&o.ID, &o.Bucket, &o.Key, &o.ETag, &o.Kind, &o.VersionKey, &o.InstallID,
+		&o.Day, &o.SizeBytes, &o.LastModified, &o.FirstSeen, &o.Gzip, &o.Status, &o.Attempts,
+		&o.LastError)
+	return o, err
 }
 
-const insertQ = `INSERT INTO uploads
-	(id, received_at, filename, size_bytes, sha256, key_id, remote_ip, meta, status,
-	 reject_reason, object_key, attempts, last_error, shipped_at)
-	VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::inet, $8::jsonb, $9, $10, $11, $12, $13, $14)`
-
-// Insert stores one row.
-func (s *PGStore) Insert(ctx context.Context, r Rec) error {
-	var meta []byte
-	if len(r.Meta) > 0 {
-		meta = r.Meta
-	}
-	_, err := s.pool.Exec(ctx, insertQ, r.ID, r.ReceivedAt, r.Filename, r.SizeBytes, r.Sha256,
-		r.KeyID, r.RemoteIP, meta, r.Status, r.RejectReason, r.ObjectKey, r.Attempts,
-		r.LastError, r.ShippedAt)
-	if err != nil {
-		return fmt.Errorf("store: insert: %w", err)
-	}
-	return nil
-}
-
-// MarkShipped records that the blob is in S3 under key.
-func (s *PGStore) MarkShipped(ctx context.Context, id string, key string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE uploads
-		SET status = 'shipped', object_key = $2, shipped_at = now(), last_error = NULL
-		WHERE id = $1::uuid`, id, key)
-	if err != nil {
-		return fmt.Errorf("store: mark shipped: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// MarkFailed records a failed shipping attempt. The row stays pending until the
-// twelfth attempt, after which it is marked failed and no longer listed.
-func (s *PGStore) MarkFailed(ctx context.Context, id, errMsg string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE uploads
-		SET attempts = attempts + 1,
-		    last_error = $2,
-		    status = CASE WHEN attempts + 1 >= $3 THEN 'failed' ELSE status END
-		WHERE id = $1::uuid`, id, errMsg, MaxAttempts)
-	if err != nil {
-		return fmt.Errorf("store: mark failed: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// Pending returns spooled rows waiting to ship, oldest first.
-func (s *PGStore) Pending(ctx context.Context, limit int) ([]Rec, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+cols+`
-		FROM uploads WHERE status = 'spooled' ORDER BY received_at LIMIT $1`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("store: pending: %w", err)
-	}
+func collectObjects(rows pgx.Rows, what string) ([]Object, error) {
 	defer rows.Close()
-
-	var out []Rec
+	var out []Object
 	for rows.Next() {
-		r, err := scanRec(rows)
+		o, err := scanObject(rows)
 		if err != nil {
-			return nil, fmt.Errorf("store: pending scan: %w", err)
+			return nil, fmt.Errorf("store: %s scan: %w", what, err)
 		}
-		out = append(out, r)
+		out = append(out, o)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: pending rows: %w", err)
+		return nil, fmt.Errorf("store: %s rows: %w", what, err)
 	}
 	return out, nil
 }
 
-// Get returns one row by id. A malformed id is simply not found, so a crafted
-// URL cannot turn into a database error.
-func (s *PGStore) Get(ctx context.Context, id string) (Rec, error) {
-	if !isUUID(id) {
-		return Rec{}, ErrNotFound
-	}
-	r, err := scanRec(s.pool.QueryRow(ctx, `SELECT `+cols+` FROM uploads WHERE id = $1::uuid`, id))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Rec{}, ErrNotFound
-	}
+// UpsertObject records a listed object. A changed etag means the object was
+// rewritten, so it goes back to new with a fresh attempt budget.
+func (s *PGStore) UpsertObject(ctx context.Context, o Object) (string, bool, error) {
+	var id string
+	var created bool
+	err := s.pool.QueryRow(ctx, `INSERT INTO objects
+		(bucket, key, etag, kind, version_key, install_id, day, size_bytes, last_modified, gzip)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (bucket, key) DO UPDATE SET
+		  etag = EXCLUDED.etag, size_bytes = EXCLUDED.size_bytes,
+		  last_modified = EXCLUDED.last_modified,
+		  status = CASE WHEN objects.etag <> EXCLUDED.etag THEN 'new' ELSE objects.status END,
+		  attempts = CASE WHEN objects.etag <> EXCLUDED.etag THEN 0 ELSE objects.attempts END
+		RETURNING id::text, (xmax = 0)`,
+		o.Bucket, o.Key, o.ETag, o.Kind, o.VersionKey, o.InstallID, o.Day, o.SizeBytes,
+		o.LastModified, o.Gzip).Scan(&id, &created)
 	if err != nil {
-		return Rec{}, fmt.Errorf("store: get: %w", err)
+		return "", false, fmt.Errorf("store: upsert %s: %w", o.Key, err)
 	}
-	return r, nil
+	return id, created, nil
 }
 
-// List returns rows received before t, newest first, every status included.
-func (s *PGStore) List(ctx context.Context, before time.Time, limit int) ([]Rec, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+cols+`
-		FROM uploads WHERE received_at < $1 ORDER BY received_at DESC LIMIT $2`, before, limit)
+// Due returns objects still to process, oldest first, skipping any that have
+// used their attempt budget.
+func (s *PGStore) Due(ctx context.Context, limit int) ([]Object, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+objCols+` FROM objects
+		WHERE status <> 'parsed' AND attempts < $2 ORDER BY last_modified LIMIT $1`, limit, MaxAttempts)
+	if err != nil {
+		return nil, fmt.Errorf("store: due: %w", err)
+	}
+	return collectObjects(rows, "due")
+}
+
+func (s *PGStore) execOne(ctx context.Context, what, q string, args ...any) error {
+	tag, err := s.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("store: %s: %w", what, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkParsed records a successful pass over the object.
+func (s *PGStore) MarkParsed(ctx context.Context, id string) error {
+	return s.execOne(ctx, "mark parsed",
+		`UPDATE objects SET status = 'parsed', last_error = NULL WHERE id = $1::uuid`, id)
+}
+
+// MarkFailed records a failed attempt and its reason.
+func (s *PGStore) MarkFailed(ctx context.Context, id, msg string) error {
+	return s.execOne(ctx, "mark failed",
+		`UPDATE objects SET status = 'failed', attempts = attempts + 1, last_error = $2
+		 WHERE id = $1::uuid`, id, msg)
+}
+
+// SaveCrashFacts replaces the crash facts of one object.
+func (s *PGStore) SaveCrashFacts(ctx context.Context, f CrashFacts) error {
+	bt, err := json.Marshal(nonNilStrings(f.Backtrace))
+	if err != nil {
+		return fmt.Errorf("store: crash facts: %w", err)
+	}
+	regs := f.Registers
+	if regs == nil {
+		regs = map[string]string{}
+	}
+	rj, err := json.Marshal(regs)
+	if err != nil {
+		return fmt.Errorf("store: crash facts: %w", err)
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO crash_facts
+		(object_id, version_body, commit, reason, code, module, module_offset, backtrace, registers, loaded_characters)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
+		ON CONFLICT (object_id) DO UPDATE SET
+		  version_body = EXCLUDED.version_body, commit = EXCLUDED.commit, reason = EXCLUDED.reason,
+		  code = EXCLUDED.code, module = EXCLUDED.module, module_offset = EXCLUDED.module_offset,
+		  backtrace = EXCLUDED.backtrace, registers = EXCLUDED.registers,
+		  loaded_characters = EXCLUDED.loaded_characters`,
+		f.ObjectID, f.VersionBody, f.Commit, f.Reason, f.Code, f.Module, f.ModuleOffset,
+		string(bt), string(rj), f.LoadedCharacters)
+	if err != nil {
+		return fmt.Errorf("store: crash facts: %w", err)
+	}
+	return nil
+}
+
+// SaveSessionFacts replaces the session facts of one object.
+func (s *PGStore) SaveSessionFacts(ctx context.Context, f SessionFacts) error {
+	el, err := json.Marshal(nonNilStrings(f.ErrorLines))
+	if err != nil {
+		return fmt.Errorf("store: session facts: %w", err)
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO session_facts
+		(object_id, version_body, windows_build, cpu, logical_cores, memory_mb, power_source, started_at, line_count, error_lines)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+		ON CONFLICT (object_id) DO UPDATE SET
+		  version_body = EXCLUDED.version_body, windows_build = EXCLUDED.windows_build,
+		  cpu = EXCLUDED.cpu, logical_cores = EXCLUDED.logical_cores, memory_mb = EXCLUDED.memory_mb,
+		  power_source = EXCLUDED.power_source, started_at = EXCLUDED.started_at,
+		  line_count = EXCLUDED.line_count, error_lines = EXCLUDED.error_lines`,
+		f.ObjectID, f.VersionBody, f.WindowsBuild, f.CPU, f.LogicalCores, f.MemoryMB,
+		f.PowerSource, f.StartedAt, f.LineCount, string(el))
+	if err != nil {
+		return fmt.Errorf("store: session facts: %w", err)
+	}
+	return nil
+}
+
+// SaveAnalysis replaces one analyzer version's output for one object.
+func (s *PGStore) SaveAnalysis(ctx context.Context, a Analysis) error {
+	out := a.Output
+	if len(out) == 0 {
+		out = []byte("{}")
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO analyses (object_id, analyzer, analyzer_version, output, score)
+		VALUES ($1::uuid, $2, $3, $4::jsonb, $5)
+		ON CONFLICT (object_id, analyzer, analyzer_version) DO UPDATE SET
+		  output = EXCLUDED.output, score = EXCLUDED.score, created_at = now()`,
+		a.ObjectID, a.Analyzer, a.AnalyzerVersion, string(out), a.Score)
+	if err != nil {
+		return fmt.Errorf("store: analysis: %w", err)
+	}
+	return nil
+}
+
+// ListObjects returns objects newest first, narrowed by f.
+func (s *PGStore) ListObjects(ctx context.Context, f Filter) ([]Object, error) {
+	before := f.Before
+	if before.IsZero() {
+		before = time.Now()
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	where := []string{"last_modified < $1"}
+	args := []any{before}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, fmt.Sprintf(cond, len(args)))
+	}
+	if f.Kind != "" {
+		add("kind = $%d", f.Kind)
+	}
+	if f.InstallID != "" {
+		add("install_id = $%d", f.InstallID)
+	}
+	if f.Version != "" {
+		add("version_key = $%d", f.Version)
+	}
+	if f.Status != "" {
+		add("status = $%d", f.Status)
+	}
+	if !f.Day.IsZero() {
+		add("day = $%d", f.Day)
+	}
+	args = append(args, limit)
+	q := `SELECT ` + objCols + ` FROM objects WHERE ` + strings.Join(where, " AND ") +
+		fmt.Sprintf(` ORDER BY last_modified DESC LIMIT $%d`, len(args))
+	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list: %w", err)
 	}
-	defer rows.Close()
-
-	var out []Rec
-	for rows.Next() {
-		r, err := scanRec(rows)
-		if err != nil {
-			return nil, fmt.Errorf("store: list scan: %w", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: list rows: %w", err)
-	}
-	return out, nil
+	return collectObjects(rows, "list")
 }
 
-// isUUID reports whether id has the canonical 8-4-4-4-12 hex shape.
-func isUUID(id string) bool {
+// GetObject returns one object. A malformed id is simply not found, so a
+// crafted URL cannot turn into a database error.
+func (s *PGStore) GetObject(ctx context.Context, id string) (Object, error) {
+	if !IsUUID(id) {
+		return Object{}, ErrNotFound
+	}
+	o, err := scanObject(s.pool.QueryRow(ctx, `SELECT `+objCols+` FROM objects WHERE id = $1::uuid`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Object{}, ErrNotFound
+	}
+	if err != nil {
+		return Object{}, fmt.Errorf("store: get: %w", err)
+	}
+	return o, nil
+}
+
+// GetCrashFacts returns the crash facts of one object, if any.
+func (s *PGStore) GetCrashFacts(ctx context.Context, id string) (CrashFacts, bool, error) {
+	if !IsUUID(id) {
+		return CrashFacts{}, false, nil
+	}
+	f := CrashFacts{ObjectID: id}
+	var bt, regs []byte
+	err := s.pool.QueryRow(ctx, `SELECT version_body, commit, reason, code, module, module_offset,
+		backtrace, registers, loaded_characters FROM crash_facts WHERE object_id = $1::uuid`, id).
+		Scan(&f.VersionBody, &f.Commit, &f.Reason, &f.Code, &f.Module, &f.ModuleOffset, &bt, &regs,
+			&f.LoadedCharacters)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CrashFacts{}, false, nil
+	}
+	if err != nil {
+		return CrashFacts{}, false, fmt.Errorf("store: crash facts: %w", err)
+	}
+	if err := json.Unmarshal(bt, &f.Backtrace); err != nil {
+		return CrashFacts{}, false, fmt.Errorf("store: crash facts backtrace: %w", err)
+	}
+	if err := json.Unmarshal(regs, &f.Registers); err != nil {
+		return CrashFacts{}, false, fmt.Errorf("store: crash facts registers: %w", err)
+	}
+	return f, true, nil
+}
+
+// GetSessionFacts returns the session facts of one object, if any.
+func (s *PGStore) GetSessionFacts(ctx context.Context, id string) (SessionFacts, bool, error) {
+	if !IsUUID(id) {
+		return SessionFacts{}, false, nil
+	}
+	f := SessionFacts{ObjectID: id}
+	var el []byte
+	err := s.pool.QueryRow(ctx, `SELECT version_body, windows_build, cpu, logical_cores, memory_mb,
+		power_source, started_at, line_count, error_lines FROM session_facts WHERE object_id = $1::uuid`, id).
+		Scan(&f.VersionBody, &f.WindowsBuild, &f.CPU, &f.LogicalCores, &f.MemoryMB, &f.PowerSource,
+			&f.StartedAt, &f.LineCount, &el)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SessionFacts{}, false, nil
+	}
+	if err != nil {
+		return SessionFacts{}, false, fmt.Errorf("store: session facts: %w", err)
+	}
+	if err := json.Unmarshal(el, &f.ErrorLines); err != nil {
+		return SessionFacts{}, false, fmt.Errorf("store: session facts error lines: %w", err)
+	}
+	return f, true, nil
+}
+
+// Stats counts objects by outcome. It doubles as the DB health check.
+func (s *PGStore) Stats(ctx context.Context) (Stats, error) {
+	var st Stats
+	err := s.pool.QueryRow(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE status = 'parsed'),
+		count(*) FILTER (WHERE status = 'failed')
+		FROM objects`).Scan(&st.Objects, &st.Parsed, &st.Failed)
+	if err != nil {
+		return Stats{}, fmt.Errorf("store: stats: %w", err)
+	}
+	return st, nil
+}
+
+// IsUUID reports whether id has the canonical 8-4-4-4-12 hex shape.
+func IsUUID(id string) bool {
 	if len(id) != 36 {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	for i := range len(id) {
 		c := id[i]
 		if i == 8 || i == 13 || i == 18 || i == 23 {
 			if c != '-' {
@@ -246,15 +475,9 @@ func isUUID(id string) bool {
 	return true
 }
 
-// Stats returns the spooled-row count and the number shipped in the last day.
-// It doubles as the DB health check for /readyz.
-func (s *PGStore) Stats(ctx context.Context) (pending int, shipped24h int, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE status = 'spooled'),
-		count(*) FILTER (WHERE status = 'shipped' AND shipped_at > now() - interval '24 hours')
-		FROM uploads`).Scan(&pending, &shipped24h)
-	if err != nil {
-		return 0, 0, fmt.Errorf("store: stats: %w", err)
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
 	}
-	return pending, shipped24h, nil
+	return s
 }

@@ -38,46 +38,6 @@ func equalHost(a, b string) bool {
 	return a != "" && b != "" && hostOnly(a) == hostOnly(b)
 }
 
-// cleanName is the spool/object base name: the base name with anything outside
-// [A-Za-z0-9._-] replaced, cut to 96 characters.
-func cleanName(name string) string {
-	name = strings.ReplaceAll(name, "\\", "/")
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		name = name[i+1:]
-	}
-	var b strings.Builder
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-	}
-	out := b.String()
-	if out == "" {
-		out = "upload.log"
-	}
-	if len(out) > 96 {
-		out = out[:96]
-	}
-	return out
-}
-
-func derefStr(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
-}
-
-func derefInt64(p *int64) int64 {
-	if p == nil {
-		return 0
-	}
-	return *p
-}
-
 func humanSize(n int64) string {
 	if n < 1024 {
 		return fmt.Sprintf("%d B", n)
