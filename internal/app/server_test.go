@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -537,5 +538,64 @@ func TestReadyzIgnoresS3Outage(t *testing.T) {
 	}
 	if out.DB != "ok" || out.S3 != "error" {
 		t.Fatalf("db=%q s3=%q, want db=ok s3=error", out.DB, out.S3)
+	}
+}
+
+func TestTextServesDecompressed(t *testing.T) {
+	e := newTestEnv(t, nil)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write([]byte("Environment: Windows 10.0 build 26100\nhook init failed\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.s3 = &fakeBucket{body: buf.Bytes()}
+	id := e.seedCrash(t)
+
+	rec := e.get(t, "/object/"+id+"/text", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := rec.Body.String(); !strings.Contains(got, "Windows 10.0 build 26100") {
+		t.Fatalf("body is not decompressed: %q", got)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("content type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != "inline" {
+		t.Fatalf("content disposition = %q, want inline", cd)
+	}
+
+	rec = e.get(t, "/object/"+id+"/text?download=1", true)
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, `filename="`) || !strings.Contains(cd, ".log\"") {
+		t.Fatalf("download disposition = %q", cd)
+	}
+}
+
+func TestTextRequiresSessionAndHandlesUnknown(t *testing.T) {
+	e := newTestEnv(t, nil)
+	id := e.seedCrash(t)
+	if rec := e.get(t, "/object/"+id+"/text", false); rec.Code != http.StatusFound {
+		t.Fatalf("no session: status = %d, want 302", rec.Code)
+	}
+	for _, path := range []string{"/object/00000000-0000-4000-8000-0000000000ff/text", "/object/nope/text"} {
+		if rec := e.get(t, path, true); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: status = %d, want 404", path, rec.Code)
+		}
+	}
+	e.srv.s3 = &fakeBucket{err: errors.New("boom")}
+	if rec := e.get(t, "/object/"+id+"/text", true); rec.Code != http.StatusBadGateway {
+		t.Fatalf("s3 failure: status = %d, want 502", rec.Code)
+	}
+}
+
+func TestListViewLinksToText(t *testing.T) {
+	e := newTestEnv(t, nil)
+	id := e.seedCrash(t)
+	body := e.get(t, "/", true).Body.String()
+	if !strings.Contains(body, "/object/"+id+"/text") {
+		t.Fatalf("list has no view link:\n%s", body)
 	}
 }

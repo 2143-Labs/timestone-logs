@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -372,6 +374,92 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, body)
 }
 
+// maxViewBytes caps what the plain-text route returns. The Worker refuses a
+// crash over 1 MB and a log over 2 MB compressed, so a body is only cut here
+// if a caller raises those caps.
+const maxViewBytes = 16 << 20
+
+// handleText serves the object decompressed: the body as the mod wrote it.
+// Inline by default so a browser can read it; ?download=1 attaches it.
+func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireSession(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !store.IsUUID(id) {
+		http.NotFound(w, r)
+		return
+	}
+	o, err := s.st.GetObject(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.log.Error("text: get failed", "id", id, "error", err)
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if s.s3 == nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	body, _, err := s.s3.Get(r.Context(), o.Key)
+	if err != nil {
+		s.log.Error("text: s3 get failed", "id", id, "key", o.Key, "error", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	defer body.Close()
+
+	text, truncated, err := readBodyText(body, o.Gzip)
+	if err != nil {
+		s.log.Error("text: decompress failed", "id", id, "key", o.Key, "error", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	name := strings.TrimSuffix(path.Base(o.Key), ".gz")
+	if name == "" {
+		name = "body.log"
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if r.URL.Query().Get("download") != "" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	} else {
+		w.Header().Set("Content-Disposition", "inline")
+	}
+	if truncated {
+		w.Header().Set("X-Truncated", "true")
+	}
+	_, _ = w.Write(text)
+}
+
+// readBodyText decompresses a stored body, capped at maxViewBytes. A body that
+// is not gzip is returned as it is, whatever the key says.
+func readBodyText(body io.Reader, gzipped bool) ([]byte, bool, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxViewBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+		return raw, false, nil
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, maxViewBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(out) > maxViewBytes {
+		return out[:maxViewBytes], true, nil
+	}
+	return out, false, nil
+}
+
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -434,7 +522,7 @@ status <select name="status"><option value="">any</option><option>new</option><o
 <td>{{.Size}}</td>
 <td>{{.Modified}}</td>
 <td><span class="status">{{.Status}}</span>{{if .Note}} <span class="note">{{.Note}}</span>{{end}}</td>
-<td><a href="/object/{{.ID}}">facts</a> · <a href="/object/{{.ID}}/raw">raw</a></td>
+<td><a href="/object/{{.ID}}">facts</a> · <a href="/object/{{.ID}}/text">view</a> · <a href="/object/{{.ID}}/raw">raw.gz</a></td>
 </tr>
 {{else}}
 <tr><td colspan="8">no objects indexed yet — the logloader runs every 5 minutes</td></tr>
@@ -445,7 +533,7 @@ status <select name="status"><option value="">any</option><option>new</option><o
 ` + pageFoot))
 
 var detailTemplate = template.Must(template.New("detail").Parse(pageHead + pageNav + `
-<p><a href="/">&larr; all objects</a> · <a href="/object/{{.Object.ID}}/raw">raw body</a></p>
+<p><a href="/">&larr; all objects</a> · <a href="/object/{{.Object.ID}}/text">view body</a> · <a href="/object/{{.Object.ID}}/text?download=1">download .log</a> · <a href="/object/{{.Object.ID}}/raw">download .gz</a></p>
 <h1>{{.Kind}} · {{.Version}}</h1>
 <p class="bar">{{.Object.Day.Format "2006-01-02"}} · {{.Object.Status}}{{if .Note}} · <span class="note">{{.Note}}</span>{{end}}</p>
 <table>
