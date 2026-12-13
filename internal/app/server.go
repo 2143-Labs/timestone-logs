@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/2143-Labs/timestone-logs/internal/s3"
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
@@ -22,7 +21,7 @@ import (
 // defaults, so a test can build a Server from a Config plus a fake Store.
 type Options struct {
 	Store            store.Store
-	S3               *s3.Client
+	S3               Bucket
 	SessionKey       []byte
 	OIDCClientSecret string
 	Now              func() time.Time
@@ -36,7 +35,7 @@ type Server struct {
 	sessionKey []byte
 	oidcSecret string
 	st         store.Store
-	s3         *s3.Client
+	s3         Bucket
 	oidc       *oidcProvider
 	log        *slog.Logger
 	now        func() time.Time
@@ -127,7 +126,9 @@ func (s *Server) Handler() http.Handler {
 		return requireHosts([]string{s.cfg.ReviewHost}, h)
 	}
 
-	mux.HandleFunc("GET /", reviewHost(s.handleReview))
+	mux.HandleFunc("GET /{$}", reviewHost(s.handleReview))
+	mux.HandleFunc("GET /object/{id}", reviewHost(s.handleObject))
+	mux.HandleFunc("GET /object/{id}/raw", reviewHost(s.handleRaw))
 	mux.HandleFunc("GET /auth/login", reviewHost(s.handleLogin))
 	mux.HandleFunc("GET /auth/callback", reviewHost(s.handleCallback))
 	mux.HandleFunc("POST /auth/logout", reviewHost(s.handleLogout))

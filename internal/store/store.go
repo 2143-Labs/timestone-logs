@@ -481,3 +481,30 @@ func nonNilStrings(s []string) []string {
 	}
 	return s
 }
+
+// ListAnalyses returns every analyzer's output for one object.
+func (s *PGStore) ListAnalyses(ctx context.Context, objectID string) ([]Analysis, error) {
+	if !IsUUID(objectID) {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT analyzer, analyzer_version, output, score
+		FROM analyses WHERE object_id = $1::uuid ORDER BY analyzer, analyzer_version`, objectID)
+	if err != nil {
+		return nil, fmt.Errorf("store: analyses: %w", err)
+	}
+	defer rows.Close()
+	var out []Analysis
+	for rows.Next() {
+		a := Analysis{ObjectID: objectID}
+		var out2 []byte
+		if err := rows.Scan(&a.Analyzer, &a.AnalyzerVersion, &out2, &a.Score); err != nil {
+			return nil, fmt.Errorf("store: analyses scan: %w", err)
+		}
+		a.Output = out2
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: analyses rows: %w", err)
+	}
+	return out, nil
+}

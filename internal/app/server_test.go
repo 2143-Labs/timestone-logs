@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -209,6 +211,18 @@ func (f *fakeStore) Stats(ctx context.Context) (store.Stats, error) {
 	return st, nil
 }
 
+func (f *fakeStore) ListAnalyses(ctx context.Context, id string) ([]store.Analysis, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []store.Analysis
+	for _, a := range f.analyses {
+		if a.ObjectID == id {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
 // seed stores an object as the loader would have indexed it.
 func (f *fakeStore) seed(t *testing.T, o store.Object) store.Object {
 	t.Helper()
@@ -304,8 +318,9 @@ func TestReviewListsRows(t *testing.T) {
 	e := newTestEnv(t, nil)
 	lm := e.clock.now()
 	day := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
-	e.st.seed(t, store.Object{Key: "crash/0.6.100/2026-12-13/a-1.log.gz", Kind: "crash", Day: day, LastModified: lm, Status: "parsed", SizeBytes: 2048})
-	e.st.seed(t, store.Object{Key: "log/0.6.100/2026-12-13/b-2.log", Kind: "log", Day: day, LastModified: lm.Add(time.Second), Status: "new", SizeBytes: 10})
+	const install = "0123456789abcdef0123456789abcdef"
+	e.st.seed(t, store.Object{Key: "crash/0.6.100/2026-12-13/a-1.log.gz", Kind: "crash", VersionKey: "0.6.100", InstallID: install, Day: day, LastModified: lm, Status: "parsed", SizeBytes: 2048})
+	e.st.seed(t, store.Object{Key: "log/0.6.100/2026-12-13/b-2.log", Kind: "log", VersionKey: "0.6.100", InstallID: install, Day: day, LastModified: lm.Add(time.Second), Status: "new", SizeBytes: 10})
 
 	req := httptest.NewRequest(http.MethodGet, "http://review.test/", nil)
 	req.Host = "review.test"
@@ -316,10 +331,152 @@ func TestReviewListsRows(t *testing.T) {
 		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"crash/0.6.100/2026-12-13/a-1.log.gz", "log/0.6.100/2026-12-13/b-2.log", "parsed", "2.0 KiB"} {
+	// html/template escapes "+" in the signature as &#43;, so the parts are checked.
+	for _, want := range []string{"crash", "log", "0.6.100", "2026-12-13", "parsed", "2.0 KiB", "01234567"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("page lacks %q:\n%s", want, body)
 		}
+	}
+}
+
+// --- detail and raw -------------------------------------------------------
+
+const crashID = "00000000-0000-4000-8000-0000000000c1"
+
+func (e *testEnv) seedCrash(t *testing.T) string {
+	t.Helper()
+	o := e.st.seed(t, store.Object{
+		ID: crashID, Key: "crash/0.6.100/2026-12-13/7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000001.log.gz",
+		Kind: "crash", VersionKey: "0.6.100", InstallID: "7148ca4a7148ca4a7148ca4a7148ca4a",
+		Day: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), LastModified: e.clock.now(),
+		Status: "parsed", SizeBytes: 1116, Gzip: true,
+	})
+	if err := e.st.SaveCrashFacts(context.Background(), store.CrashFacts{
+		ObjectID: crashID, VersionBody: "0.6.99", Code: "0xC000001D", Reason: "Windows exception",
+		Module: "d3d9.dll", ModuleOffset: 0x3FB124, Backtrace: []string{"a", "<no module>"},
+		Registers: map[string]string{"R8": "0000000000000006"},
+	}); err != nil {
+		t.Fatalf("seed facts: %v", err)
+	}
+	if err := e.st.SaveAnalysis(context.Background(), store.Analysis{
+		ObjectID: crashID, Analyzer: "rules", AnalyzerVersion: "1", Output: []byte(`{"signature":"d3d9.dll+0x3FB124"}`), Score: 1,
+	}); err != nil {
+		t.Fatalf("seed analysis: %v", err)
+	}
+	return o.ID
+}
+
+func (e *testEnv) get(t *testing.T, path string, withSession bool) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://review.test"+path, nil)
+	req.Host = "review.test"
+	if withSession {
+		req.AddCookie(e.srv.sessionCookie("user-1"))
+	}
+	rec := httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestObjectRendersFacts(t *testing.T) {
+	e := newTestEnv(t, nil)
+	id := e.seedCrash(t)
+	rec := e.get(t, "/object/"+id, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"0xC000001D", "d3d9.dll", "0x3FB124", "0.6.99", "R8", "0000000000000006", "rules", "no module"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("page lacks %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestObjectNotFound(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.seedCrash(t)
+	for _, path := range []string{"/object/00000000-0000-4000-8000-0000000000ff", "/object/not-a-uuid"} {
+		if rec := e.get(t, path, true); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: status = %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+func TestRawRequiresSession(t *testing.T) {
+	e := newTestEnv(t, nil)
+	id := e.seedCrash(t)
+	rec := e.get(t, "/object/"+id+"/raw", false)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/auth/login" {
+		t.Fatalf("status = %d location = %q, want 302 /auth/login", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// fakeBucket serves bodies and can be told to fail.
+type fakeBucket struct {
+	body []byte
+	err  error
+}
+
+func (b *fakeBucket) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if b.err != nil {
+		return nil, 0, b.err
+	}
+	return io.NopCloser(bytes.NewReader(b.body)), int64(len(b.body)), nil
+}
+
+func (b *fakeBucket) BucketOK(ctx context.Context) error { return nil }
+
+func TestRawServesTheStoredBody(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.s3 = &fakeBucket{body: []byte("gzipped bytes")}
+	id := e.seedCrash(t)
+	rec := e.get(t, "/object/"+id+"/raw", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if rec.Body.String() != "gzipped bytes" {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/gzip" {
+		t.Fatalf("content type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, ".log.gz") {
+		t.Fatalf("content disposition = %q", cd)
+	}
+}
+
+func TestRawS3FailureIs502WithoutTheError(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.s3 = &fakeBucket{err: errors.New("dial tcp 10.0.0.1:443: i/o timeout")}
+	id := e.seedCrash(t)
+	rec := e.get(t, "/object/"+id+"/raw", true)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "i/o timeout") {
+		t.Fatalf("the body leaks the storage error: %q", rec.Body.String())
+	}
+}
+
+func TestListRejectsMalformedFilters(t *testing.T) {
+	e := newTestEnv(t, nil)
+	for _, q := range []string{"/?day=yesterday", "/?before=nope"} {
+		if rec := e.get(t, q, true); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", q, rec.Code)
+		}
+	}
+}
+
+func TestListFiltersByKind(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.seedCrash(t)
+	e.st.seed(t, store.Object{Key: "log/0.6.100/2026-12-13/b-2.log", Kind: "log",
+		InstallID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", VersionKey: "0.6.100",
+		LastModified: e.clock.now(), Status: "parsed"})
+	body := e.get(t, "/?kind=log", true).Body.String()
+	if strings.Contains(body, "7148ca4a") || !strings.Contains(body, "aaaaaaaa") {
+		t.Fatalf("kind filter did not narrow the list:\n%s", body)
 	}
 }
 
