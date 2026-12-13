@@ -127,7 +127,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	q.Set("response_type", "code")
 	q.Set("client_id", s.cfg.OIDCClientID)
 	q.Set("redirect_uri", s.cfg.OIDCRedirectURL)
-	q.Set("scope", "openid profile email")
+	q.Set("scope", loginScope)
 	q.Set("state", state)
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", challenge)
@@ -141,6 +141,12 @@ func pkceChallenge(verifier string) string {
 }
 
 // handleCallback finishes the code flow and, if the user is in the allowed
+// loginScope is what the authorization request asks for. "groups" is not
+// decoration: Pocket ID only includes the groups claim in userinfo when it is
+// requested, and the callback reads that claim to decide who may review logs.
+// Without it every account looks like it is in no group.
+const loginScope = "openid profile email groups"
+
 // group, plants the signed session cookie.
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
