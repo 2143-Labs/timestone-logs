@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -77,6 +78,46 @@ func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, err
 		size = *out.ContentLength
 	}
 	return out.Body, size, nil
+}
+
+// Object is one listed object.
+type Object struct {
+	Key          string
+	Size         int64
+	ETag         string
+	LastModified time.Time
+}
+
+// List returns every object under prefix, following continuation tokens. It
+// returns an error, never a truncated slice, once more than max objects exist.
+func (c *Client) List(ctx context.Context, prefix string, max int) ([]Object, error) {
+	var out []Object
+	var token *string
+	for {
+		page, err := c.api.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+			Bucket:            aws.String(c.bucket),
+			Prefix:            aws.String(prefix),
+			MaxKeys:           aws.Int32(1000),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("s3: list %s: %w", prefix, err)
+		}
+		for _, o := range page.Contents {
+			if len(out) == max {
+				return nil, fmt.Errorf("s3: more than %d objects under %q", max, prefix)
+			}
+			obj := Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size), ETag: strings.Trim(aws.ToString(o.ETag), "\"")}
+			if o.LastModified != nil {
+				obj.LastModified = *o.LastModified
+			}
+			out = append(out, obj)
+		}
+		if !aws.ToBool(page.IsTruncated) || page.NextContinuationToken == nil {
+			return out, nil
+		}
+		token = page.NextContinuationToken
+	}
 }
 
 // BucketOK checks the bucket is reachable; /readyz uses it.
