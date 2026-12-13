@@ -1,5 +1,5 @@
-// Command logs is both halves of the upload pipeline: `logs serve` answers
-// signed uploads and the review UI, `logs ship` drains the spool to SeaweedFS.
+// Command logs serves the admin review UI for crash and session logs indexed
+// from R2.
 package main
 
 import (
@@ -16,8 +16,6 @@ import (
 
 	"github.com/2143-Labs/timestone-logs/internal/app"
 	"github.com/2143-Labs/timestone-logs/internal/s3"
-	"github.com/2143-Labs/timestone-logs/internal/ship"
-	"github.com/2143-Labs/timestone-logs/internal/sig"
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
@@ -35,13 +33,8 @@ func main() {
 			slog.Error("serve stopped", "error", err)
 			os.Exit(1)
 		}
-	case "ship":
-		if err := runShip(); err != nil {
-			slog.Error("ship stopped", "error", err)
-			os.Exit(1)
-		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: logs [serve|ship]\n")
+		fmt.Fprintf(os.Stderr, "usage: logs serve\n")
 		os.Exit(2)
 	}
 }
@@ -51,10 +44,6 @@ func runServe() error {
 	defer stop()
 
 	cfg, err := app.LoadConfig()
-	if err != nil {
-		return err
-	}
-	ring, err := sig.LoadRing(cfg.KeysFile)
 	if err != nil {
 		return err
 	}
@@ -70,7 +59,7 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
-	srv, err := app.NewServer(cfg, app.Options{Ring: ring, Store: st, S3: s3c})
+	srv, err := app.NewServer(cfg, app.Options{Store: st, S3: s3c})
 	if err != nil {
 		return err
 	}
@@ -81,28 +70,15 @@ func runServe() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	internal := &http.Server{
-		Addr:              cfg.InternalAddr,
-		Handler:           srv.InternalHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
 
 	// Refresh the cached S3 status in the background: /readyz must never wait on
-	// the tunnel, because an unreachable SeaweedFS is a state this service is
-	// designed to ride out (uploads spool, the shipper retries).
+	// the object store, because an R2 outage only breaks the raw-body links.
 	go srv.WatchS3(ctx, 30*time.Second)
 
-	errs := make(chan error, 2)
+	errs := make(chan error, 1)
 	go func() {
-		slog.Info("serving uploads", "addr", public.Addr, "logs", cfg.LogsHost, "review", cfg.ReviewHost)
+		slog.Info("serving review", "addr", public.Addr, "review", cfg.ReviewHost)
 		if err := public.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errs <- err
-		}
-	}()
-	go func() {
-		slog.Info("serving internal api", "addr", internal.Addr)
-		if err := internal.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
 	}()
@@ -116,31 +92,5 @@ func runServe() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = public.Shutdown(shutdownCtx)
-	_ = internal.Shutdown(shutdownCtx)
 	return nil
-}
-
-func runShip() error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	env, err := ship.LoadEnv()
-	if err != nil {
-		return err
-	}
-	s3c, err := s3.New(ctx, env.Endpoint, env.Region, env.AccessKey, env.SecretKey, env.Bucket)
-	if err != nil {
-		return err
-	}
-	sh, err := ship.New(ship.Config{
-		InternalURL: env.InternalURL,
-		Token:       env.Token,
-		Poll:        env.Poll,
-		S3:          s3c,
-	})
-	if err != nil {
-		return err
-	}
-	slog.Info("shipping spool", "internal", env.InternalURL, "bucket", env.Bucket, "poll", env.Poll)
-	return sh.Run(ctx)
 }

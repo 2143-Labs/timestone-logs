@@ -4,23 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net"
-	"net/http"
 	"strconv"
 	"strings"
-	"time"
 )
-
-// newUUID returns a random (version 4) UUID in canonical form.
-func newUUID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("app: random: %w", err)
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
 
 // randomHex returns n random bytes hex-encoded.
 func randomHex(n int) (string, error) {
@@ -29,20 +15,6 @@ func randomHex(n int) (string, error) {
 		return "", fmt.Errorf("app: random: %w", err)
 	}
 	return hex.EncodeToString(b), nil
-}
-
-// isHex reports whether s is exactly n lowercase hex characters.
-func isHex(s string, n int) bool {
-	if len(s) != n {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // hostOnly drops a trailing :port and lowercases, so a listener's bare
@@ -64,35 +36,6 @@ func hostOnly(h string) string {
 
 func equalHost(a, b string) bool {
 	return a != "" && b != "" && hostOnly(a) == hostOnly(b)
-}
-
-// clientIP is the first X-Forwarded-For entry when present, else the peer.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-// forwardedIP is the client address as the ingress saw it. It is nil when
-// X-Forwarded-For is absent, and the row stores NULL in that case.
-func forwardedIP(r *http.Request) *string {
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff == "" {
-		return nil
-	}
-	first := strings.TrimSpace(strings.Split(xff, ",")[0])
-	if first == "" {
-		return nil
-	}
-	return &first
 }
 
 // cleanName is the spool/object base name: the base name with anything outside
@@ -119,26 +62,6 @@ func cleanName(name string) string {
 		out = out[:96]
 	}
 	return out
-}
-
-// allowedName limits uploads to the kinds of file a player would send. ".gz"
-// covers the mod, which gzips a log before sending it, so "crash.log.gz" and
-// "session.log.gz" are accepted; the review page shows the name as it arrived.
-func allowedName(name string) bool {
-	lower := strings.ToLower(name)
-	for _, ext := range []string{".log", ".txt", ".zip", ".gz"} {
-		if strings.HasSuffix(lower, ext) {
-			return true
-		}
-	}
-	return false
-}
-
-func strPtr(s string) *string {
-	if s == "" {
-		return nil
-	}
-	return &s
 }
 
 func derefStr(p *string) string {
@@ -168,12 +91,4 @@ func humanSize(n int64) string {
 		}
 	}
 	return fmt.Sprintf("%.1f TiB", f/1024)
-}
-
-func retryAfterSeconds(d time.Duration) string {
-	secs := int(d.Seconds())
-	if secs < 1 {
-		secs = 1
-	}
-	return fmt.Sprint(secs)
 }

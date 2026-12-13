@@ -8,7 +8,6 @@ import (
 	"html/template"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -181,16 +180,6 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	name := derefStr(rec.Filename)
 	if name == "" {
 		http.Error(w, "no blob for this upload", http.StatusGone)
-		return
-	}
-
-	if f, err := os.Open(s.spool.Path(rec.ID, name, rec.ReceivedAt)); err == nil {
-		defer f.Close()
-		size := int64(-1)
-		if info, err := f.Stat(); err == nil {
-			size = info.Size()
-		}
-		writeAttachment(w, name, size, f)
 		return
 	}
 
