@@ -129,6 +129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", reviewHost(s.handleReview))
 	mux.HandleFunc("GET /object/{id}", reviewHost(s.handleObject))
 	mux.HandleFunc("GET /object/{id}/raw", reviewHost(s.handleRaw))
+	mux.HandleFunc("GET /object/{id}/text", reviewHost(s.handleText))
 	mux.HandleFunc("GET /auth/login", reviewHost(s.handleLogin))
 	mux.HandleFunc("GET /auth/callback", reviewHost(s.handleCallback))
 	mux.HandleFunc("POST /auth/logout", reviewHost(s.handleLogout))
