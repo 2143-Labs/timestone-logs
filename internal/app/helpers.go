@@ -121,10 +121,12 @@ func cleanName(name string) string {
 	return out
 }
 
-// allowedName limits uploads to the three kinds of file a player would send.
+// allowedName limits uploads to the kinds of file a player would send. ".gz"
+// covers the mod, which gzips a log before sending it, so "crash.log.gz" and
+// "session.log.gz" are accepted; the review page shows the name as it arrived.
 func allowedName(name string) bool {
 	lower := strings.ToLower(name)
-	for _, ext := range []string{".log", ".txt", ".zip"} {
+	for _, ext := range []string{".log", ".txt", ".zip", ".gz"} {
 		if strings.HasSuffix(lower, ext) {
 			return true
 		}

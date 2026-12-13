@@ -138,7 +138,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !allowedName(h.name) {
-		s.rejectUpload(w, rec, rejection{http.StatusUnsupportedMediaType, "bad-name", "only .log, .txt and .zip uploads are accepted"})
+		s.rejectUpload(w, rec, rejection{http.StatusUnsupportedMediaType, "bad-name", "only .log, .txt, .zip and .gz uploads are accepted"})
 		return
 	}
 	if h.size > s.cfg.MaxUploadBytes {
