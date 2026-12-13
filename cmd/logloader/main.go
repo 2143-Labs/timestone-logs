@@ -60,18 +60,49 @@ func run(every time.Duration, batch int, prefixes []string, maxList int, maxObje
 		return fmt.Errorf("missing required environment variable(s): %s", strings.Join(missing, ", "))
 	}
 
-	st, err := store.NewPG(ctx, dsn)
-	if err != nil {
-		return err
+	// A freshly started pod cannot reach the database for its first seconds:
+	// the node's network policy chains are programmed asynchronously, so the
+	// first connection is refused. One-shot mode reports that; loop mode
+	// retries, because a Deployment is restarted far less often than a pass.
+	connect := func() (*store.PGStore, *s3.Client, error) {
+		st, err := store.NewPG(ctx, dsn)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := st.Migrate(ctx); err != nil {
+			st.Close()
+			return nil, nil, err
+		}
+		s3c, err := s3.New(ctx, endpoint, region, access, secret, bucket)
+		if err != nil {
+			st.Close()
+			return nil, nil, err
+		}
+		return st, s3c, nil
+	}
+	var st *store.PGStore
+	var s3c *s3.Client
+	if every > 0 {
+		retryAfter := min(every, 15*time.Second)
+		for {
+			var err error
+			if st, s3c, err = connect(); err == nil {
+				break
+			}
+			slog.Warn("startup: not reachable yet, retrying", "error", err, "in", retryAfter)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(retryAfter):
+			}
+		}
+	} else {
+		var err error
+		if st, s3c, err = connect(); err != nil {
+			return err
+		}
 	}
 	defer st.Close()
-	if err := st.Migrate(ctx); err != nil {
-		return err
-	}
-	s3c, err := s3.New(ctx, endpoint, region, access, secret, bucket)
-	if err != nil {
-		return err
-	}
 
 	analyzers := []loader.Analyzer{loader.Rules{}}
 	if url := strings.TrimSpace(os.Getenv("LOGLOADER_MODEL_URL")); url != "" {
