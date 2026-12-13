@@ -1,12 +1,11 @@
-// Package s3 wraps the SeaweedFS S3 endpoint: path-style SigV4 against a fixed
-// base endpoint, static credentials from the tenant secret.
+// Package s3 wraps the bucket the logs live in (Cloudflare R2): path-style
+// SigV4 against a fixed base endpoint, static credentials from the tenant secret.
 package s3
 
 import (
 	"context"
 	"fmt"
 	"io"
-	"path"
 	"strings"
 	"time"
 
@@ -52,8 +51,8 @@ func New(ctx context.Context, endpoint, region, accessKey, secretKey, bucket str
 	api := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
-		// The upload path owns its retry policy (five seconds to five
-		// minutes); let the SDK fail fast so the attempt counter is real.
+		// Callers own the retry policy (the loader retries on its next pass);
+		// let the SDK fail fast so the attempt counter is real.
 		o.Retryer = aws.NopRetryer{}
 		// SeaweedFS does not implement the SDK's default trailing checksums.
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
@@ -62,38 +61,8 @@ func New(ctx context.Context, endpoint, region, accessKey, secretKey, bucket str
 	return &Client{api: api, bucket: bucket}, nil
 }
 
-// Bucket is the bucket this client writes to.
+// Bucket is the bucket this client reads.
 func (c *Client) Bucket() string { return c.bucket }
-
-// Put uploads body as key. size must be the exact byte count.
-func (c *Client) Put(ctx context.Context, key string, body io.Reader, size int64) error {
-	_, err := c.api.PutObject(ctx, &awss3.PutObjectInput{
-		Bucket:        aws.String(c.bucket),
-		Key:           aws.String(key),
-		Body:          body,
-		ContentLength: aws.Int64(size),
-		ContentType:   aws.String("application/octet-stream"),
-	})
-	if err != nil {
-		return fmt.Errorf("s3: put %s: %w", key, err)
-	}
-	return nil
-}
-
-// Head returns the stored object's size.
-func (c *Client) Head(ctx context.Context, key string) (int64, error) {
-	out, err := c.api.HeadObject(ctx, &awss3.HeadObjectInput{
-		Bucket: aws.String(c.bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		return 0, fmt.Errorf("s3: head %s: %w", key, err)
-	}
-	if out.ContentLength == nil {
-		return 0, fmt.Errorf("s3: head %s: no content length", key)
-	}
-	return *out.ContentLength, nil
-}
 
 // Get opens an object for reading.
 func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
@@ -111,21 +80,50 @@ func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, err
 	return out.Body, size, nil
 }
 
+// Object is one listed object.
+type Object struct {
+	Key          string
+	Size         int64
+	ETag         string
+	LastModified time.Time
+}
+
+// List returns every object under prefix, following continuation tokens. It
+// returns an error, never a truncated slice, once more than max objects exist.
+func (c *Client) List(ctx context.Context, prefix string, max int) ([]Object, error) {
+	var out []Object
+	var token *string
+	for {
+		page, err := c.api.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+			Bucket:            aws.String(c.bucket),
+			Prefix:            aws.String(prefix),
+			MaxKeys:           aws.Int32(1000),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("s3: list %s: %w", prefix, err)
+		}
+		for _, o := range page.Contents {
+			if len(out) == max {
+				return nil, fmt.Errorf("s3: more than %d objects under %q", max, prefix)
+			}
+			obj := Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size), ETag: strings.Trim(aws.ToString(o.ETag), "\"")}
+			if o.LastModified != nil {
+				obj.LastModified = *o.LastModified
+			}
+			out = append(out, obj)
+		}
+		if !aws.ToBool(page.IsTruncated) || page.NextContinuationToken == nil {
+			return out, nil
+		}
+		token = page.NextContinuationToken
+	}
+}
+
 // BucketOK checks the bucket is reachable; /readyz uses it.
 func (c *Client) BucketOK(ctx context.Context) error {
 	if _, err := c.api.HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: aws.String(c.bucket)}); err != nil {
 		return fmt.Errorf("s3: head bucket %s: %w", c.bucket, err)
 	}
 	return nil
-}
-
-// ObjectKey is the blob layout shared by the shipper and the server's ack
-// handler: logs/<yyyy>/<mm>/<dd>/<basename>. Both must compute the same key.
-func ObjectKey(t time.Time, name string) string {
-	t = t.UTC()
-	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
-	if base == "." || base == "/" || base == "" {
-		base = "upload.log"
-	}
-	return path.Join("logs", t.Format("2006"), t.Format("01"), t.Format("02"), base)
 }
