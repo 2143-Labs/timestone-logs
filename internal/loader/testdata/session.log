@@ -1,0 +1,7 @@
+=== UMVC3Hook Log Start 2026-12-13 10:00:00.000 (switched to C:\logs\umvc3.log) ===
+UMVC3Hook started
+Environment: processor "AMD Ryzen 9 5900X 12-Core Processor" signature=0xA20F10 microcode=0x00000000/0x00A20F10 logical cores=24 memory=32716 MB
+Environment: Windows 10.0 build 26100
+Environment: power source=mains battery=none battery saver=off plan=balanced
+hook init failed to load dinput8.dll
+everything fine

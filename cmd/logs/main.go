@@ -23,9 +23,8 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	cmd := "serve"
-	args := os.Args[1:]
-	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
-		cmd, args = args[0], args[1:]
+	if len(os.Args) > 1 && os.Args[1] != "" && os.Args[1][0] != '-' {
+		cmd = os.Args[1]
 	}
 	switch cmd {
 	case "serve":
