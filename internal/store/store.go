@@ -59,7 +59,8 @@ type Analysis struct {
 	Score                               float64
 }
 
-// Filter narrows ListObjects. Zero fields match everything.
+// Filter narrows ListObjects. Zero fields match everything; InstallID matches
+// by prefix, the rest exactly.
 type Filter struct {
 	Kind, InstallID, Version, Status string
 	Day                              time.Time // zero = any
@@ -356,7 +357,7 @@ func (s *PGStore) ListObjects(ctx context.Context, f Filter) ([]Object, error) {
 		add("kind = $%d", f.Kind)
 	}
 	if f.InstallID != "" {
-		add("install_id = $%d", f.InstallID)
+		add("starts_with(install_id, $%d)", f.InstallID)
 	}
 	if f.Version != "" {
 		add("version_key = $%d", f.Version)

@@ -12,12 +12,13 @@ import (
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
-// Analyzer turns one object's facts and body into an analysis. An error is
-// logged and skipped by the ingestor; it never fails the object.
+// Analyzer turns one object's facts and the head of its body into an
+// analysis. head is the first bodyHeadBytes bytes of the plaintext. An error
+// is logged and skipped by the ingestor; it never fails the object.
 type Analyzer interface {
 	Name() string
 	Version() string
-	Analyze(ctx context.Context, o store.Object, crash *store.CrashFacts, session *store.SessionFacts, body []byte) (store.Analysis, error)
+	Analyze(ctx context.Context, o store.Object, crash *store.CrashFacts, session *store.SessionFacts, head []byte) (store.Analysis, error)
 }
 
 // Rules is the deterministic analyzer that always runs.
@@ -70,6 +71,7 @@ func NewHTTPModel(url, model string) *HTTPModel {
 func (m *HTTPModel) Name() string    { return "model" }
 func (m *HTTPModel) Version() string { return m.Model }
 
+// bodyHeadBytes is how much of the plaintext the analyzers see.
 const bodyHeadBytes = 4096
 
 type modelRequest struct {
@@ -87,7 +89,7 @@ type modelResponse struct {
 	Notes string  `json:"notes"`
 }
 
-func (m *HTTPModel) Analyze(ctx context.Context, o store.Object, crash *store.CrashFacts, session *store.SessionFacts, body []byte) (store.Analysis, error) {
+func (m *HTTPModel) Analyze(ctx context.Context, o store.Object, crash *store.CrashFacts, session *store.SessionFacts, head []byte) (store.Analysis, error) {
 	req := modelRequest{Kind: o.Kind, Version: o.VersionKey}
 	switch {
 	case crash != nil:
@@ -101,7 +103,6 @@ func (m *HTTPModel) Analyze(ctx context.Context, o store.Object, crash *store.Cr
 			req.Version = session.VersionBody
 		}
 	}
-	head := body
 	if len(head) > bodyHeadBytes {
 		head = head[:bodyHeadBytes]
 	}

@@ -154,7 +154,7 @@ func (f *fakeStore) ListObjects(ctx context.Context, flt store.Filter) ([]store.
 	for _, o := range f.objs {
 		if !o.LastModified.Before(before) ||
 			(flt.Kind != "" && o.Kind != flt.Kind) ||
-			(flt.InstallID != "" && o.InstallID != flt.InstallID) ||
+			(flt.InstallID != "" && !strings.HasPrefix(o.InstallID, flt.InstallID)) ||
 			(flt.Version != "" && o.VersionKey != flt.Version) ||
 			(flt.Status != "" && o.Status != flt.Status) ||
 			(!flt.Day.IsZero() && !o.Day.Equal(flt.Day)) {
@@ -337,6 +337,19 @@ func TestReviewListsRows(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("page lacks %q:\n%s", want, body)
 		}
+	}
+
+	// The list shows the install's first 8 hex; filtering by them finds its rows.
+	req = httptest.NewRequest(http.MethodGet, "http://review.test/?install=01234567", nil)
+	req.Host = "review.test"
+	req.AddCookie(e.srv.sessionCookie("user-1"))
+	rec = httptest.NewRecorder()
+	e.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install prefix: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	if n := strings.Count(rec.Body.String(), `<tr class="s-`); n != 2 {
+		t.Fatalf("install prefix: %d rows, want 2:\n%s", n, rec.Body.String())
 	}
 }
 

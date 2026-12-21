@@ -1,7 +1,11 @@
 package loader
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,7 +20,7 @@ func fixture(t *testing.T, name string) []byte {
 }
 
 func TestParseCrashFullBlock(t *testing.T) {
-	f, err := ParseCrash(fixture(t, "crash.log"))
+	f, err := ParseCrash(bytes.NewReader(fixture(t, "crash.log")))
 	if err != nil {
 		t.Fatalf("ParseCrash: %v", err)
 	}
@@ -46,7 +50,7 @@ func TestParseCrashFullBlock(t *testing.T) {
 
 func TestParseCrashCaptureStartedOnly(t *testing.T) {
 	body := []byte("=== UMVC3Hook crash capture started ===\nTIMESTONE_VERSION=0.6.99\nreason=Windows exception\ncommit=deadbee code=0xC0000005 exception=0x1 thread=2 rip=0x0 rsp=0x0\n")
-	f, err := ParseCrash(body)
+	f, err := ParseCrash(bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("ParseCrash: %v", err)
 	}
@@ -59,14 +63,14 @@ func TestParseCrashCaptureStartedOnly(t *testing.T) {
 }
 
 func TestParseCrashNoHeader(t *testing.T) {
-	if _, err := ParseCrash([]byte("Environment: Windows 10.0 build 1\n")); err == nil {
+	if _, err := ParseCrash(bytes.NewReader([]byte("Environment: Windows 10.0 build 1\n"))); err == nil {
 		t.Fatal("want an error for a body with no crash header")
 	}
 }
 
 func TestParseCrashDirtyCommitAndNoModule(t *testing.T) {
 	body := []byte("=== UMVC3Hook crash 2026-12-13 00:00:00.000 ===\ncommit=abc1234 (dirty)\nreason=w\ncode=0xC0000005 exception=0x1 thread=1\nfault: 0x0000000000000000  <no module>\n")
-	f, err := ParseCrash(body)
+	f, err := ParseCrash(bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("ParseCrash: %v", err)
 	}
@@ -79,7 +83,7 @@ func TestParseCrashDirtyCommitAndNoModule(t *testing.T) {
 }
 
 func TestParseSession(t *testing.T) {
-	f, err := ParseSession(fixture(t, "session.log"))
+	f, err := ParseSession(bytes.NewReader(fixture(t, "session.log")))
 	if err != nil {
 		t.Fatalf("ParseSession: %v", err)
 	}
@@ -138,23 +142,34 @@ func TestParseKey(t *testing.T) {
 	}
 }
 
-func TestDecompress(t *testing.T) {
+// readBody opens raw with openBody and reads it all; err is the first error
+// from either step.
+func readBody(raw []byte, rawLimit, maxDec int64) ([]byte, error) {
+	body, err := openBody(io.NopCloser(bytes.NewReader(raw)), "k", rawLimit, maxDec)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return io.ReadAll(body)
+}
+
+func TestOpenBody(t *testing.T) {
 	plain := fixture(t, "session.log")
-	out, err := Decompress(plain)
-	if err != nil || string(out) != string(plain) {
-		t.Fatalf("plain passthrough: err=%v equal=%v", err, string(out) == string(plain))
+	out, err := readBody(plain, 1<<20, 1<<20)
+	if err != nil || !bytes.Equal(out, plain) {
+		t.Fatalf("plain passthrough: err=%v equal=%v", err, bytes.Equal(out, plain))
 	}
-	gz := fixture(t, "session.log.gz")
-	out, err = Decompress(gz)
-	if err != nil || string(out) != string(plain) {
-		t.Fatalf("gunzip: err=%v equal=%v", err, string(out) == string(plain))
+	out, err = readBody(fixture(t, "session.log.gz"), 1<<20, 1<<20)
+	if err != nil || !bytes.Equal(out, plain) {
+		t.Fatalf("gunzip: err=%v equal=%v", err, bytes.Equal(out, plain))
 	}
-	if _, err := Decompress([]byte{0x1f, 0x8b, 0, 0}); err == nil {
-		t.Fatal("want an error for a truncated gzip stream")
+	if _, err := readBody([]byte{0x1f, 0x8b, 0, 0}, 1<<20, 1<<20); err == nil || !strings.HasPrefix(classifyErr(err).Error(), "bad-gzip:") {
+		t.Fatalf("truncated gzip: err=%v, want bad-gzip: ...", err)
 	}
-	huge := make([]byte, maxDecompressed+1)
-	out, err = Decompress(gzipBytes(t, huge))
-	if err == nil || out != nil {
-		t.Fatalf("over-cap body: out=%d bytes err=%v, want the cap error", len(out), err)
+	if _, err := readBody(gzipBytes(t, make([]byte, 1025)), 1<<20, 1024); err == nil || !strings.Contains(err.Error(), "decompressed body over 1 MiB") {
+		t.Fatalf("over-cap body: err=%v, want the cap error", err)
+	}
+	if _, err := readBody(bytes.Repeat([]byte("a"), 101), 100, 1<<20); !errors.Is(err, errTooLarge) {
+		t.Fatalf("over raw limit: err=%v, want too-large", err)
 	}
 }

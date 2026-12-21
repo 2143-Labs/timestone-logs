@@ -232,4 +232,8 @@ func TestListObjectsFilters(t *testing.T) {
 	if len(day) != 1 {
 		t.Fatalf("combined filter = %+v", day)
 	}
+	prefix, err := s.ListObjects(ctx, Filter{InstallID: "01234567"})
+	if err != nil || len(prefix) != 2 {
+		t.Fatalf("install prefix = %+v err=%v, want 2 rows", prefix, err)
+	}
 }
