@@ -78,9 +78,10 @@ one-shot `load` reports that failure instead, which is what a Job wants.
    `objects`. A key that does not match the Worker's layout is logged and skipped — that is how the
    retired `logs/…` prefix stays out.
 2. **Process.** Take due objects (`status <> 'parsed'`, fewer than 5 attempts) until none are left:
-   fetch, gunzip if it starts `1f 8b` (capped at 16 MiB), parse the body, save the facts, run every
-   analyser, then mark the object `parsed`. A failure marks the object `failed` with the reason and
-   the pass continues. An analyser's error is logged and skipped: it never fails the object.
+   stream the body, gunzip if it starts `1f 8b` (capped at 256 MiB decompressed), parse it line by
+   line, save the facts, run every analyser on the first 4096 bytes, then mark the object `parsed`.
+   A failure marks the object `failed` with the reason and the pass continues. An analyser's error
+   is logged and skipped: it never fails the object.
 
 A changed `etag` sends an object back to `new` with a fresh attempt budget.
 
@@ -119,7 +120,7 @@ skips.
 
 | Path | What |
 |---|---|
-| `GET /` | the list, newest first, 200 a page; filters `kind`, `day`, `version`, `install`, `status`; `?before=<RFC3339>` pages back |
+| `GET /` | the list, newest first, 200 a page; filters `kind`, `day`, `version`, `install` (prefix), `status`; `?before=<RFC3339>` pages back |
 | `GET /object/{id}` | crash facts (code, reason, commit, `module+0xoffset`, backtrace, registers, loaded characters) or session facts, plus every analysis |
 | `GET /object/{id}/raw` | the stored body as an attachment, `application/gzip` when the Worker gzipped it |
 | `GET /healthz` | liveness, always 200, any Host |

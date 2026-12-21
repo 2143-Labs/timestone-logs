@@ -264,6 +264,58 @@ func TestPassMarksFailuresAndKeepsGoing(t *testing.T) {
 	}
 }
 
+func TestPassProcessesBodyOver16MiB(t *testing.T) {
+	st := newFakeStore()
+	b := newBucket(t)
+	const bigKey = "log/0.6.100/2026-12-13/7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000003.log.gz"
+	filler := []byte("info filler line, large log\n")
+	body := append(fixture(t, "session.log"), bytes.Repeat(filler, 17<<20/len(filler)+1)...)
+	if len(body) <= 17<<20 {
+		t.Fatalf("body is %d bytes, want over 17 MiB", len(body))
+	}
+	gz := gzipBytes(t, body)
+	b.objs = append(b.objs, s3.Object{Key: bigKey, Size: int64(len(gz)), ETag: "e4", LastModified: b.objs[1].LastModified.Add(time.Minute)})
+	b.bodys[bigKey] = gz
+	ing := newIngestor(st, b)
+
+	run, err := ing.Pass(context.Background(), []string{"crash/", "log/"})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if run.Failed != 0 || run.Processed != 3 {
+		t.Fatalf("pass = %+v, failures %v", run, st.failures)
+	}
+	if o := st.objs[bigKey]; o.Status != "parsed" {
+		t.Fatalf("object status = %q, want parsed", o.Status)
+	}
+	if s := st.session[bigKey]; s.WindowsBuild != "10.0 build 26100" || s.LineCount <= 500000 {
+		t.Fatalf("session facts = windows %q lines %d", s.WindowsBuild, s.LineCount)
+	}
+}
+
+func TestPassFailsOverDecompressedCap(t *testing.T) {
+	st := newFakeStore()
+	const key = "log/0.6.100/2026-12-13/7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000004.log.gz"
+	gz := gzipBytes(t, bytes.Repeat([]byte("x\n"), 1<<20))
+	b := &fakeBucket{
+		objs:  []s3.Object{{Key: key, Size: int64(len(gz)), ETag: "e1", LastModified: time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)}},
+		bodys: map[string][]byte{key: gz},
+	}
+	ing := newIngestor(st, b)
+	ing.MaxDecompressed = 1 << 20
+
+	run, err := ing.Pass(context.Background(), []string{"log/"})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if run.Failed != 1 {
+		t.Fatalf("pass = %+v", run)
+	}
+	if got := st.failures[key]; got != "decompressed body over 1 MiB" {
+		t.Fatalf("last_error = %q", got)
+	}
+}
+
 func TestAnalyzerErrorDoesNotFailTheObject(t *testing.T) {
 	st := newFakeStore()
 	b := newBucket(t)

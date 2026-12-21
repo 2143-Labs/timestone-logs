@@ -3,7 +3,7 @@
 package loader
 
 import (
-	"bytes"
+	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -37,28 +37,133 @@ func ParseKey(key string) (kind, version, install string, day time.Time, err err
 	return m[1], m[2], m[4], day, nil
 }
 
-// maxDecompressed bounds a gunzipped body, so a small bomb cannot exhaust the
-// pod's memory.
-const maxDecompressed = 16 << 20
+const (
+	// defaultMaxObjectBytes bounds a stored (possibly gzipped) body when
+	// Ingestor.MaxObjectBytes is unset.
+	defaultMaxObjectBytes = 4 << 20
+	// maxDecompressed bounds a gunzipped body, so a small bomb cannot keep the
+	// pod busy indefinitely. Bodies are streamed, so this costs no memory.
+	maxDecompressed = 256 << 20
+)
 
-// Decompress gunzips raw when it starts with the gzip magic, else returns it.
-func Decompress(raw []byte) ([]byte, error) {
-	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
-		return raw, nil
+// errTooLarge marks a stored body over the raw byte limit.
+var errTooLarge = errors.New("too-large")
+
+// gzipErr marks an error from the gzip decoder, so it is reported as bad-gzip.
+type gzipErr struct{ err error }
+
+func (e gzipErr) Error() string { return e.err.Error() }
+func (e gzipErr) Unwrap() error { return e.err }
+
+// rawBodyReader counts the stored bytes and fails past limit.
+type rawBodyReader struct {
+	r     io.Reader
+	limit int64
+	n     int64
+	key   string
+}
+
+func (b *rawBodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.n += int64(n)
+	if b.n > b.limit {
+		return n, errTooLarge
 	}
-	zr, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
+	if err != nil && err != io.EOF {
+		return n, fmt.Errorf("read %s: %w", b.key, err)
+	}
+	return n, err
+}
+
+// capReader fails once more than limit plaintext bytes have been read.
+type capReader struct {
+	r        io.Reader
+	limit, n int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if c.n > c.limit {
+		return n, fmt.Errorf("decompressed body over %d MiB", (c.limit+(1<<20)-1)>>20)
+	}
+	return n, err
+}
+
+// gzipReader tags decoder errors as gzipErr.
+type gzipReader struct{ zr *gzip.Reader }
+
+func (g *gzipReader) Read(p []byte) (int, error) {
+	n, err := g.zr.Read(p)
+	if err != nil && err != io.EOF {
+		return n, gzipErr{err}
+	}
+	return n, err
+}
+
+// bodyCloser closes every layer of an opened body.
+type bodyCloser struct {
+	io.Reader
+	closers []io.Closer
+}
+
+func (b *bodyCloser) Close() error {
+	for _, c := range b.closers {
+		c.Close()
+	}
+	return nil
+}
+
+// headTee passes reads through and keeps the first max bytes.
+type headTee struct {
+	r   io.Reader
+	max int
+	buf []byte
+}
+
+func (h *headTee) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if room := h.max - len(h.buf); room > 0 && n > 0 {
+		h.buf = append(h.buf, p[:min(n, room)]...)
+	}
+	return n, err
+}
+
+// openBody returns the plaintext stream of a stored body: gunzip when the
+// bytes start with 1f 8b, otherwise pass them through. Raw bytes past
+// rawLimit fail with errTooLarge; decompressed bytes past maxDec fail with an
+// error naming that limit. Callers must Close the result.
+func openBody(rc io.ReadCloser, key string, rawLimit, maxDec int64) (io.ReadCloser, error) {
+	raw := &rawBodyReader{r: rc, limit: rawLimit, key: key}
+	br := bufio.NewReader(raw)
+	magic, err := br.Peek(2)
+	if err != nil && err != io.EOF {
 		return nil, err
 	}
-	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, maxDecompressed+1))
-	if err != nil {
-		return nil, err
+	r := io.Reader(br)
+	closers := []io.Closer{rc}
+	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("bad-gzip: %w", err)
+		}
+		r = &gzipReader{zr: zr}
+		closers = append([]io.Closer{zr}, closers...)
 	}
-	if len(out) > maxDecompressed {
-		return nil, errors.New("decompressed body over 16 MiB")
+	return &bodyCloser{Reader: &capReader{r: r, limit: maxDec}, closers: closers}, nil
+}
+
+// classifyErr turns a body read error into the failure recorded on the object.
+func classifyErr(err error) error {
+	// A raw over-limit read inside gzip surfaces wrapped in gzipErr.
+	if errors.Is(err, errTooLarge) {
+		return errTooLarge
 	}
-	return out, nil
+	var ge gzipErr
+	if errors.As(err, &ge) {
+		return fmt.Errorf("bad-gzip: %w", ge.err)
+	}
+	return err
 }
 
 // Bucket is the part of the S3 client the ingestor uses.
@@ -76,6 +181,8 @@ type Ingestor struct {
 	Bucket         string
 	Batch, MaxList int
 	MaxObjectBytes int64
+	// MaxDecompressed bounds the plaintext of one body; 0 means maxDecompressed.
+	MaxDecompressed int64
 }
 
 // Run counts one pass.
@@ -147,39 +254,38 @@ func (i *Ingestor) Pass(ctx context.Context, prefixes []string) (Run, error) {
 	}
 }
 
-// process parses one object and records its facts and analyses.
+// process streams one object, parses it and records its facts and analyses.
 func (i *Ingestor) process(ctx context.Context, o store.Object) error {
 	limit := i.MaxObjectBytes
 	if limit <= 0 {
-		limit = maxDecompressed
+		limit = defaultMaxObjectBytes
+	}
+	maxDec := i.MaxDecompressed
+	if maxDec <= 0 {
+		maxDec = maxDecompressed
 	}
 	if o.SizeBytes > limit {
-		return errors.New("too-large")
+		return errTooLarge
 	}
 	rc, _, err := i.S3.Get(ctx, o.Key)
 	if err != nil {
 		return err
 	}
-	raw, err := io.ReadAll(io.LimitReader(rc, limit+1))
-	rc.Close()
+	body, err := openBody(rc, o.Key, limit, maxDec)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", o.Key, err)
+		rc.Close()
+		return classifyErr(err)
 	}
-	if int64(len(raw)) > limit {
-		return errors.New("too-large")
-	}
-	body, err := Decompress(raw)
-	if err != nil {
-		return fmt.Errorf("bad-gzip: %w", err)
-	}
+	defer body.Close()
+	head := &headTee{r: body, max: bodyHeadBytes}
 
 	var crash *store.CrashFacts
 	var session *store.SessionFacts
 	switch o.Kind {
 	case "crash":
-		f, err := ParseCrash(body)
+		f, err := ParseCrash(head)
 		if err != nil {
-			return err
+			return classifyErr(err)
 		}
 		f.ObjectID = o.ID
 		if err := i.Store.SaveCrashFacts(ctx, f); err != nil {
@@ -187,9 +293,9 @@ func (i *Ingestor) process(ctx context.Context, o store.Object) error {
 		}
 		crash = &f
 	case "log":
-		f, err := ParseSession(body)
+		f, err := ParseSession(head)
 		if err != nil {
-			return err
+			return classifyErr(err)
 		}
 		f.ObjectID = o.ID
 		if err := i.Store.SaveSessionFacts(ctx, f); err != nil {
@@ -201,7 +307,7 @@ func (i *Ingestor) process(ctx context.Context, o store.Object) error {
 	}
 
 	for _, a := range i.Analyzers {
-		out, err := a.Analyze(ctx, o, crash, session, body)
+		out, err := a.Analyze(ctx, o, crash, session, head.buf)
 		if err != nil {
 			i.Log.Warn("analyzer failed", "analyzer", a.Name(), "key", o.Key, "error", err)
 			continue

@@ -1,7 +1,9 @@
 package loader
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,7 +19,7 @@ import (
 // addresses of people, never hex addresses, so nothing here depends on the
 // rewritten fields.
 var (
-	crashHeaderRE  = regexp.MustCompile(`(?m)^=== UMVC3Hook crash`)
+	crashHeader    = "=== UMVC3Hook crash"
 	captureStarted = "=== UMVC3Hook crash capture started ==="
 	versionRE      = regexp.MustCompile(`(?m)^TIMESTONE_VERSION=(\S+)`)
 	commitRE       = regexp.MustCompile(`(?m)^commit=(\S+(?: \(dirty\))?)`)
@@ -30,34 +32,86 @@ var (
 
 const maxFrames = 64
 
+// eachLine calls fn for each line of r without its trailing "\n". newline is
+// true when the line ended with '\n'. A nil reader returns nil.
+func eachLine(r io.Reader, fn func(line string, newline bool) error) error {
+	if r == nil {
+		return nil
+	}
+	br := bufio.NewReader(r)
+	for {
+		s, err := br.ReadString('\n')
+		if len(s) > 0 {
+			newline := strings.HasSuffix(s, "\n")
+			if ferr := fn(strings.TrimSuffix(s, "\n"), newline); ferr != nil {
+				return ferr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 // ParseCrash extracts the facts of the last complete crash block, falling
 // back to the last capture-started preamble when the full block never made
-// it to disk.
-func ParseCrash(body []byte) (store.CrashFacts, error) {
-	text := strings.ReplaceAll(string(body), "\r\n", "\n")
-	starts := crashHeaderRE.FindAllStringIndex(text, -1)
-	if len(starts) == 0 {
-		return store.CrashFacts{}, errors.New("no crash header")
-	}
-	blocks := make([]string, len(starts))
-	for i, s := range starts {
-		end := len(text)
-		if i+1 < len(starts) {
-			end = starts[i+1][0]
+// it to disk. Only the candidate blocks are kept in memory.
+func ParseCrash(r io.Reader) (store.CrashFacts, error) {
+	var cur strings.Builder
+	var lastComplete, lastCapture string
+	inBlock := false
+	finish := func() {
+		if cur.Len() == 0 {
+			return
 		}
-		blocks[i] = text[s[0]:end]
-	}
-	block := ""
-	for i := len(blocks) - 1; i >= 0; i-- {
-		if !strings.HasPrefix(blocks[i], captureStarted) {
-			block = blocks[i]
-			break
+		text := cur.String()
+		if strings.HasPrefix(text, captureStarted) {
+			lastCapture = text
+		} else {
+			lastComplete = text
 		}
+		cur.Reset()
+	}
+	err := eachLine(r, func(line string, newline bool) error {
+		if newline {
+			// CRLF line endings read as LF.
+			line = strings.TrimSuffix(line, "\r")
+		}
+		if strings.HasPrefix(line, crashHeader) {
+			if inBlock {
+				finish()
+			}
+			inBlock = true
+		}
+		if inBlock {
+			cur.WriteString(line)
+			if newline {
+				cur.WriteByte('\n')
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return store.CrashFacts{}, err
+	}
+	if inBlock {
+		finish()
+	}
+	block := lastComplete
+	if block == "" {
+		block = lastCapture
 	}
 	if block == "" {
-		block = blocks[len(blocks)-1]
+		return store.CrashFacts{}, errors.New("no crash header")
 	}
+	return parseCrashBlock(block), nil
+}
 
+// parseCrashBlock extracts the facts of one crash block.
+func parseCrashBlock(block string) store.CrashFacts {
 	var f store.CrashFacts
 	f.VersionBody = firstGroup(versionRE, block)
 	f.Commit = firstGroup(commitRE, block)
@@ -100,7 +154,7 @@ func ParseCrash(body []byte) (store.CrashFacts, error) {
 			f.LoadedCharacters = strings.Join(chars, "\n")
 		}
 	}
-	return f, nil
+	return f
 }
 
 // The session grammar is upstream's environment_log.cpp and the Log Start
@@ -118,35 +172,66 @@ var (
 	maxErrLine = 300
 )
 
-// ParseSession extracts what a session log says about the machine and run. It
-// never fails on content: an empty body gives zero facts.
-func ParseSession(body []byte) (store.SessionFacts, error) {
-	text := string(body)
+// ParseSession extracts what a session log says about the machine and run,
+// one line at a time. Each field takes its first matching line. It never fails
+// on content: an empty body gives zero facts.
+func ParseSession(r io.Reader) (store.SessionFacts, error) {
 	var f store.SessionFacts
-	f.CPU = firstGroup(cpuRE, text)
-	f.LogicalCores = atoi(firstGroup(coresRE, text))
-	f.MemoryMB = atoi(firstGroup(memoryRE, text))
-	f.WindowsBuild = firstGroup(windowsRE, text)
-	f.PowerSource = firstGroup(powerRE, text)
-	f.VersionBody = firstGroup(anyVerRE, text)
-	// The player's local wall clock; the zone is unknown, so it is stored as UTC.
-	if raw := firstGroup(startRE, text); raw != "" {
-		if t, err := time.Parse("2006-01-02 15:04:05.000", raw); err == nil {
-			f.StartedAt = &t
+	var seenCPU, seenCores, seenMem, seenWin, seenPower, seenVer, seenStart bool
+	err := eachLine(r, func(line string, newline bool) error {
+		if newline {
+			f.LineCount++
 		}
-	}
-	f.LineCount = strings.Count(text, "\n")
-	for line := range strings.SplitSeq(text, "\n") {
-		if len(f.ErrorLines) == maxErrors {
-			break
-		}
-		if errorRE.MatchString(line) {
-			line = strings.TrimRight(line, "\r")
-			if len(line) > maxErrLine {
-				line = line[:maxErrLine]
+		if !seenCPU {
+			if m := cpuRE.FindStringSubmatch(line); m != nil {
+				seenCPU, f.CPU = true, m[1]
 			}
-			f.ErrorLines = append(f.ErrorLines, line)
 		}
+		if !seenCores {
+			if m := coresRE.FindStringSubmatch(line); m != nil {
+				seenCores, f.LogicalCores = true, atoi(m[1])
+			}
+		}
+		if !seenMem {
+			if m := memoryRE.FindStringSubmatch(line); m != nil {
+				seenMem, f.MemoryMB = true, atoi(m[1])
+			}
+		}
+		if !seenWin {
+			if m := windowsRE.FindStringSubmatch(line); m != nil {
+				seenWin, f.WindowsBuild = true, m[1]
+			}
+		}
+		if !seenPower {
+			if m := powerRE.FindStringSubmatch(line); m != nil {
+				seenPower, f.PowerSource = true, m[1]
+			}
+		}
+		if !seenVer {
+			if m := anyVerRE.FindStringSubmatch(line); m != nil {
+				seenVer, f.VersionBody = true, m[1]
+			}
+		}
+		if !seenStart {
+			if m := startRE.FindStringSubmatch(line); m != nil {
+				seenStart = true
+				// The player's local wall clock; the zone is unknown, so it is stored as UTC.
+				if t, err := time.Parse("2006-01-02 15:04:05.000", m[1]); err == nil {
+					f.StartedAt = &t
+				}
+			}
+		}
+		if len(f.ErrorLines) < maxErrors && errorRE.MatchString(line) {
+			l := strings.TrimRight(line, "\r")
+			if len(l) > maxErrLine {
+				l = l[:maxErrLine]
+			}
+			f.ErrorLines = append(f.ErrorLines, l)
+		}
+		return nil
+	})
+	if err != nil {
+		return f, err
 	}
 	return f, nil
 }
