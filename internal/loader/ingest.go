@@ -18,17 +18,33 @@ import (
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
-// keyRE is the Worker's key layout (tools/log_worker/worker.js upstream):
-// <kind>/<version>/<YYYY-MM-DD>/<install>-<uuid>.log[.gz]. The version keeps
-// only digits and dots and falls back to "unknown"; an install id that is not
-// 32 hex characters is stored as "anonymous".
-var keyRE = regexp.MustCompile(`^(crash|log)/([0-9.]+|unknown)/(\d{4}-\d{2}-\d{2})/([0-9a-f]{32}|anonymous)-[0-9a-f-]{36}\.log(\.gz)?$`)
+// keyRE matches crash and session-log keys, the Worker's layout
+// (tools/log_worker/worker.js upstream):
+// <crash|log>/<version>/<YYYY-MM-DD>/<install>-<uuid>[-manual|-auto].log[.gz].
+// The version falls back to "unknown"; an install id that is not 32 hex
+// characters is stored as "anonymous". The -manual/-auto ending comes from the
+// Worker's x-timestone-sent header; older names have none.
+var keyRE = regexp.MustCompile(`^(crash|log)/([0-9.a-z]{1,16})/(\d{4}-\d{2}-\d{2})/([0-9a-f]{32}|anonymous)-[0-9a-f-]{36}(?:-(?:manual|auto))?\.log(?:\.gz)?$`)
 
-// ParseKey splits a Worker key into its segments.
+// replayKeyRE matches replay keys:
+// <desync|crash>/<version>/<YYYY-MM-DD>/[<match16>-g<game>-]<install>-<uuid>[-manual|-auto].tsr[.gz].
+// A desync key may begin with its netplay match; a crash replay lives under
+// crash/ with .tsr.
+var replayKeyRE = regexp.MustCompile(`^(desync|crash)/([0-9.a-z]{1,16})/(\d{4}-\d{2}-\d{2})/(?:[0-9a-f]{16}-g\d+-)?([0-9a-f]{32}|anonymous)-[0-9a-f-]{36}(?:-(?:manual|auto))?\.tsr(?:\.gz)?$`)
+
+// ParseKey splits a Worker key into its segments. The kind is "crash" or "log"
+// for a text log, "desync" for a replay under desync/ and "crashreplay" for a
+// replay under crash/.
 func ParseKey(key string) (kind, version, install string, day time.Time, err error) {
 	m := keyRE.FindStringSubmatch(key)
 	if m == nil {
-		return "", "", "", time.Time{}, fmt.Errorf("loader: %q is not a Worker key", key)
+		m = replayKeyRE.FindStringSubmatch(key)
+		if m == nil {
+			return "", "", "", time.Time{}, fmt.Errorf("loader: %q is not a Worker key", key)
+		}
+		if m[1] == "crash" {
+			m[1] = "crashreplay"
+		}
 	}
 	day, err = time.Parse("2006-01-02", m[3])
 	if err != nil {
@@ -302,6 +318,17 @@ func (i *Ingestor) process(ctx context.Context, o store.Object) error {
 			return err
 		}
 		session = &f
+	case "desync", "crashreplay":
+		f, err := ParseReplay(head)
+		if err != nil {
+			return classifyErr(err)
+		}
+		f.ObjectID = o.ID
+		if err := i.Store.SaveReplayFacts(ctx, f); err != nil {
+			return err
+		}
+		// The analyzers read text logs; a replay has only its header facts.
+		return i.Store.MarkParsed(ctx, o.ID)
 	default:
 		return fmt.Errorf("unknown kind %q", o.Kind)
 	}

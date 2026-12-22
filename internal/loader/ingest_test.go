@@ -37,6 +37,7 @@ type fakeStore struct {
 	order    []string
 	crash    map[string]store.CrashFacts
 	session  map[string]store.SessionFacts
+	replay   map[string]store.ReplayFacts
 	analyses []store.Analysis
 	failures map[string]string
 }
@@ -44,7 +45,8 @@ type fakeStore struct {
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		objs: map[string]store.Object{}, crash: map[string]store.CrashFacts{},
-		session: map[string]store.SessionFacts{}, failures: map[string]string{},
+		session: map[string]store.SessionFacts{}, replay: map[string]store.ReplayFacts{},
+		failures: map[string]string{},
 	}
 }
 
@@ -106,6 +108,11 @@ func (f *fakeStore) SaveSessionFacts(_ context.Context, s store.SessionFacts) er
 	return nil
 }
 
+func (f *fakeStore) SaveReplayFacts(_ context.Context, r store.ReplayFacts) error {
+	f.replay[r.ObjectID] = r
+	return nil
+}
+
 func (f *fakeStore) SaveAnalysis(_ context.Context, a store.Analysis) error {
 	f.analyses = append(f.analyses, a)
 	return nil
@@ -122,6 +129,9 @@ func (f *fakeStore) GetCrashFacts(context.Context, string) (store.CrashFacts, bo
 }
 func (f *fakeStore) GetSessionFacts(context.Context, string) (store.SessionFacts, bool, error) {
 	return store.SessionFacts{}, false, nil
+}
+func (f *fakeStore) GetReplayFacts(context.Context, string) (store.ReplayFacts, bool, error) {
+	return store.ReplayFacts{}, false, nil
 }
 func (f *fakeStore) Stats(context.Context) (store.Stats, error) { return store.Stats{}, nil }
 
@@ -223,6 +233,63 @@ func TestPassIndexesAndProcesses(t *testing.T) {
 	}
 	if run.Inserted != 0 || run.Processed != 0 || run.Failed != 0 || run.Updated != 2 {
 		t.Fatalf("second pass = %+v", run)
+	}
+}
+
+func TestPassIndexesAndParsesReplays(t *testing.T) {
+	const (
+		desyncKey = "desync/0.6.107/2026-12-21/0123456789abcdef-g42-7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000006-auto.tsr.gz"
+		replayKey = "crash/0.6.103/2026-12-16/b6f5b35149e936fff43b6a2642496a63-580dabdf-ec5b-4a0d-895b-bf037fda5908.tsr"
+	)
+	header := replayHeader(t)
+	gz := gzipBytes(t, header)
+	mod := time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC)
+	st := newFakeStore()
+	b := &fakeBucket{
+		objs: []s3.Object{
+			{Key: desyncKey, Size: int64(len(gz)), ETag: "e1", LastModified: mod},
+			{Key: replayKey, Size: int64(len(header)), ETag: "e2", LastModified: mod.Add(time.Minute)},
+		},
+		bodys: map[string][]byte{desyncKey: gz, replayKey: header},
+	}
+	run, err := newIngestor(st, b).Pass(context.Background(), []string{"desync/", "crash/"})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if run.Scanned != 2 || run.Processed != 2 || run.Failed != 0 {
+		t.Fatalf("pass = %+v, failures %v", run, st.failures)
+	}
+	if o := st.objs[desyncKey]; o.Kind != "desync" || o.InstallID != "7148ca4a7148ca4a7148ca4a7148ca4a" || o.Status != "parsed" || !o.Gzip {
+		t.Fatalf("desync object = %+v", o)
+	}
+	if o := st.objs[replayKey]; o.Kind != "crashreplay" || o.InstallID != "b6f5b35149e936fff43b6a2642496a63" || o.Status != "parsed" || o.Gzip {
+		t.Fatalf("crash replay object = %+v", o)
+	}
+	for _, key := range []string{desyncKey, replayKey} {
+		f := st.replay[key]
+		if f.DesyncFrame != 1234 || f.Chars != [2][3]int{{1, 21, 30}, {0, 2, 35}} || f.MatchID != "0123456789abcdef" {
+			t.Fatalf("%s: replay facts = %+v", key, f)
+		}
+	}
+	if len(st.analyses) != 0 {
+		t.Fatalf("analyses = %+v, want none for replays", st.analyses)
+	}
+}
+
+func TestPassMarksBadReplayFailed(t *testing.T) {
+	const key = "desync/0.6.107/2026-12-21/7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000007.tsr.gz"
+	gz := gzipBytes(t, []byte("not a replay"))
+	st := newFakeStore()
+	b := &fakeBucket{
+		objs:  []s3.Object{{Key: key, Size: int64(len(gz)), ETag: "e1", LastModified: time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC)}},
+		bodys: map[string][]byte{key: gz},
+	}
+	run, err := newIngestor(st, b).Pass(context.Background(), []string{"desync/"})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if run.Failed != 1 || st.failures[key] != "no replay header" {
+		t.Fatalf("pass = %+v, last_error = %q", run, st.failures[key])
 	}
 }
 

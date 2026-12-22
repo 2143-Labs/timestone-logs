@@ -21,7 +21,7 @@ func newTestStore(t *testing.T) *PGStore {
 		t.Fatalf("NewPG: %v", err)
 	}
 	t.Cleanup(s.Close)
-	if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS analyses, crash_facts, session_facts, objects, uploads`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS analyses, crash_facts, session_facts, replay_facts, objects, uploads`); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
 	return s
@@ -59,13 +59,97 @@ func TestMigrateDropsUploadsAndIsIdempotent(t *testing.T) {
 	if tableExists(t, s, "uploads") {
 		t.Fatal("uploads still exists after Migrate")
 	}
-	for _, name := range []string{"objects", "crash_facts", "session_facts", "analyses"} {
+	for _, name := range []string{"objects", "crash_facts", "session_facts", "replay_facts", "analyses"} {
 		if !tableExists(t, s, name) {
 			t.Fatalf("%s missing after Migrate", name)
 		}
 	}
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatalf("second Migrate: %v", err)
+	}
+}
+
+// TestMigrateWidensAnExistingKindCheck starts from the CHECK that databases
+// created before replays were indexed still carry.
+func TestMigrateWidensAnExistingKindCheck(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `ALTER TABLE objects DROP CONSTRAINT objects_kind_check;
+		ALTER TABLE objects ADD CONSTRAINT objects_kind_check CHECK (kind IN ('crash','log'))`); err != nil {
+		t.Fatalf("restore the old check: %v", err)
+	}
+	o := testObject("desync/a", "e")
+	o.Kind = "desync"
+	if _, _, err := s.UpsertObject(ctx, o); err == nil {
+		t.Fatal("the old check accepted a desync object")
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate over the old check: %v", err)
+	}
+	if _, _, err := s.UpsertObject(ctx, o); err != nil {
+		t.Fatalf("desync object after Migrate: %v", err)
+	}
+	o.Key, o.Kind = "other/a", "other"
+	if _, _, err := s.UpsertObject(ctx, o); err == nil {
+		t.Fatal("the check accepted an unknown kind")
+	}
+}
+
+func TestReplayFactsRoundTripAndCascade(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o := testObject("desync/0.6.107/2026-12-21/0123456789abcdef-g42-7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000006.tsr.gz", "e")
+	o.Kind = "desync"
+	id, _, err := s.UpsertObject(ctx, o)
+	if err != nil {
+		t.Fatalf("upsert desync: %v", err)
+	}
+	cr := testObject("crash/0.6.103/2026-12-16/b6f5b35149e936fff43b6a2642496a63-580dabdf-ec5b-4a0d-895b-bf037fda5908.tsr.gz", "e")
+	cr.Kind = "crashreplay"
+	if _, _, err := s.UpsertObject(ctx, cr); err != nil {
+		t.Fatalf("upsert crashreplay: %v", err)
+	}
+
+	started := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	want := ReplayFacts{
+		ObjectID: id, Build: "0.6.107", Commit: "abc1234", StartedAt: &started,
+		Frames: 1800, DesyncFrame: 1234, CrashFrame: 0, EndReason: 2, Winner: 255, LocalSide: 1,
+		GameID: 7, MatchID: "0123456789abcdef", Chars: [2][3]int{{1, 21, 30}, {0, 2, 35}},
+	}
+	if err := s.SaveReplayFacts(ctx, want); err != nil {
+		t.Fatalf("SaveReplayFacts: %v", err)
+	}
+	want.Frames = 1801
+	if err := s.SaveReplayFacts(ctx, want); err != nil {
+		t.Fatalf("second SaveReplayFacts: %v", err)
+	}
+	got, ok, err := s.GetReplayFacts(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("GetReplayFacts: ok=%v err=%v", ok, err)
+	}
+	if got.StartedAt == nil || !got.StartedAt.Equal(started) {
+		t.Fatalf("started = %v, want %v", got.StartedAt, started)
+	}
+	got.StartedAt = want.StartedAt // compared above; pointers never match
+	if got != want {
+		t.Fatalf("facts = %+v, want %+v", got, want)
+	}
+
+	if _, err := s.pool.Exec(ctx, `DELETE FROM objects WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM replay_facts`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("replay_facts after delete = %d err=%v, want 0", n, err)
+	}
+	if _, ok, err := s.GetReplayFacts(ctx, id); ok || err != nil {
+		t.Fatalf("GetReplayFacts after delete: ok=%v err=%v", ok, err)
 	}
 }
 

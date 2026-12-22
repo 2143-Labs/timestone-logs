@@ -289,6 +289,16 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 			}
 			page.ErrorLines = f.ErrorLines
 		}
+	case "desync", "crashreplay":
+		f, found, err := s.st.GetReplayFacts(ctx, id)
+		if err != nil {
+			s.log.Error("object: replay facts failed", "id", id, "error", err)
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if found {
+			page.Facts = replayFacts(o, f)
+		}
 	}
 	page.Analyses = s.analyses(ctx, id)
 
@@ -297,6 +307,56 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 	if err := detailTemplate.Execute(w, page); err != nil {
 		s.log.Error("object: render failed", "error", err)
 	}
+}
+
+// replayFacts renders a replay's header facts as detail rows. The start time
+// and the match are left out when the header has none.
+func replayFacts(o store.Object, f store.ReplayFacts) []fact {
+	at := fact{"crash frame", strconv.Itoa(f.CrashFrame)}
+	if o.Kind == "desync" {
+		at = fact{"desync frame", strconv.Itoa(f.DesyncFrame)}
+	}
+	facts := []fact{
+		{"teams", teamName(f.Chars[0]) + " vs " + teamName(f.Chars[1])},
+		{"frames", strconv.Itoa(f.Frames)},
+		at,
+		{"end reason", endReasonName(f.EndReason)},
+		{"winner", sideName(f.Winner)},
+		{"recorded by", sideName(f.LocalSide)},
+		{"build", f.Build},
+		{"commit", f.Commit},
+	}
+	if f.StartedAt != nil {
+		facts = append(facts, fact{"start time", f.StartedAt.UTC().Format("2006-01-02 15:04:05")})
+	}
+	if f.MatchID != "" {
+		facts = append(facts, fact{"match", f.MatchID})
+	}
+	return append(facts, fact{"game", strconv.FormatInt(f.GameID, 10)}, fact{"object", o.Key})
+}
+
+func teamName(chars [3]int) string {
+	return loader.CharacterName(chars[0]) + "/" + loader.CharacterName(chars[1]) + "/" + loader.CharacterName(chars[2])
+}
+
+// endReasonName names the header's endReason (upstream's replay.h).
+func endReasonName(n int) string {
+	names := []string{"none", "result", "abandoned", "crash", "lost"}
+	if n < 0 || n >= len(names) {
+		return strconv.Itoa(n)
+	}
+	return names[n]
+}
+
+// sideName names a player side; anything else (255 is "no winner") is empty.
+func sideName(n int) string {
+	switch n {
+	case 0:
+		return "P1"
+	case 1:
+		return "P2"
+	}
+	return ""
 }
 
 // analyses returns every analyzer's output for one object.
@@ -362,9 +422,12 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 	name := path.Base(o.Key)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
-	if o.Gzip {
+	switch {
+	case o.Gzip:
 		w.Header().Set("Content-Type", "application/gzip")
-	} else {
+	case strings.HasSuffix(o.Key, ".tsr"):
+		w.Header().Set("Content-Type", "application/octet-stream")
+	default:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
 	if size >= 0 {
@@ -503,7 +566,7 @@ const pageFoot = `</body>
 
 var reviewTemplate = template.Must(template.New("list").Parse(pageHead + pageNav + `
 <form class="filters" method="get">
-kind <select name="kind"><option value="">any</option><option value="crash"{{if eq .Kind "crash"}} selected{{end}}>crash</option><option value="log"{{if eq .Kind "log"}} selected{{end}}>log</option></select>
+kind <select name="kind"><option value="">any</option><option value="crash"{{if eq .Kind "crash"}} selected{{end}}>crash</option><option value="log"{{if eq .Kind "log"}} selected{{end}}>log</option><option value="desync"{{if eq .Kind "desync"}} selected{{end}}>desync</option><option value="crashreplay"{{if eq .Kind "crashreplay"}} selected{{end}}>crashreplay</option></select>
 day <input name="day" placeholder="2026-12-13">
 version <input name="version" placeholder="0.6.100">
 install <input name="install" placeholder="first 8 hex">
@@ -522,7 +585,7 @@ status <select name="status"><option value="">any</option><option>new</option><o
 <td>{{.Size}}</td>
 <td>{{.Modified}}</td>
 <td><span class="status">{{.Status}}</span>{{if .Note}} <span class="note">{{.Note}}</span>{{end}}</td>
-<td><a href="/object/{{.ID}}">facts</a> · <a href="/object/{{.ID}}/text">view</a> · <a href="/object/{{.ID}}/raw">raw.gz</a></td>
+<td><a href="/object/{{.ID}}">facts</a>{{if or (eq .Kind "crash") (eq .Kind "log")}} · <a href="/object/{{.ID}}/text">view</a>{{end}} · <a href="/object/{{.ID}}/raw">raw</a></td>
 </tr>
 {{else}}
 <tr><td colspan="8">no objects indexed yet — the logloader runs every 5 minutes</td></tr>
@@ -533,7 +596,7 @@ status <select name="status"><option value="">any</option><option>new</option><o
 ` + pageFoot))
 
 var detailTemplate = template.Must(template.New("detail").Parse(pageHead + pageNav + `
-<p><a href="/">&larr; all objects</a> · <a href="/object/{{.Object.ID}}/text">view body</a> · <a href="/object/{{.Object.ID}}/text?download=1">download .log</a> · <a href="/object/{{.Object.ID}}/raw">download .gz</a></p>
+<p><a href="/">&larr; all objects</a>{{if or (eq .Object.Kind "crash") (eq .Object.Kind "log")}} · <a href="/object/{{.Object.ID}}/text">view body</a> · <a href="/object/{{.Object.ID}}/text?download=1">download .log</a>{{end}} · <a href="/object/{{.Object.ID}}/raw">download raw</a></p>
 <h1>{{.Kind}} · {{.Version}}</h1>
 <p class="bar">{{.Object.Day.Format "2006-01-02"}} · {{.Object.Status}}{{if .Note}} · <span class="note">{{.Note}}</span>{{end}}</p>
 <table>

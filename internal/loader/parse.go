@@ -2,7 +2,10 @@ package loader
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strconv"
@@ -234,6 +237,82 @@ func ParseSession(r io.Reader) (store.SessionFacts, error) {
 		return f, err
 	}
 	return f, nil
+}
+
+const (
+	replayHeaderBytes = 384
+	// filetimeUnixEpoch is 1970-01-01 as a Windows FILETIME (100 ns since 1601).
+	filetimeUnixEpoch = 116444736000000000
+)
+
+// characterNames is the game's character-id table (kCharNames upstream), the
+// same list the Worker's Discord lines use.
+var characterNames = []string{
+	"None", "Ryu", "Chun-Li", "Akuma", "Chris", "Wesker", "Viewtiful Joe", "Dante", "Trish",
+	"Frank West", "Spencer", "Arthur", "Amaterasu", "Zero", "Tron", "Morrigan", "Hsien-Ko",
+	"Felicia", "C. Viper", "Haggar", "Jill", "Strider", "Vergil", "Phoenix Wright", "Firebrand",
+	"Nemesis", "Spider-Man", "Captain America", "Wolverine", "Magneto", "Hulk", "She-Hulk",
+	"Taskmaster", "Iron Man", "Thor", "Dr. Doom", "Phoenix", "Shuma-Gorath", "MODOK", "Dormammu",
+	"Deadpool", "Storm", "Super-Skrull", "Sentinel", "X-23", "Nova", "Rocket Raccoon",
+	"Ghost Rider", "Iron Fist", "Dr. Strange", "Hawkeye", "Galactus",
+}
+
+// CharacterName returns the name of a character id from a replay header, or "?"
+// when it is not in the table.
+func CharacterName(id int) string {
+	if id < 0 || id >= len(characterNames) {
+		return "?"
+	}
+	return characterNames[id]
+}
+
+// ParseReplay reads one replay's TSRP header (384 packed little-endian bytes:
+// magic 0:4 "TSRP", build 12:36, commit 36:52, startTime 52:60 (Windows
+// FILETIME), frames 60:64, desyncFrame 64:68, crashFrame 68:72, gameId 72:76,
+// endReason 82, winner 83, localSide 84, ReplayConfig.chars 90:114
+// (int32[2][3]), matchId 278:286). It fails with "no replay header" when the
+// stream is shorter than the header or does not start with "TSRP".
+func ParseReplay(r io.Reader) (store.ReplayFacts, error) {
+	var f store.ReplayFacts
+	var b [replayHeaderBytes]byte
+	// Compared by identity: a truncated gzip body wraps ErrUnexpectedEOF in
+	// gzipErr and must stay bad-gzip.
+	if _, err := io.ReadFull(r, b[:]); err == io.EOF || err == io.ErrUnexpectedEOF {
+		return f, errors.New("no replay header")
+	} else if err != nil {
+		return f, err
+	}
+	if string(b[0:4]) != "TSRP" {
+		return f, errors.New("no replay header")
+	}
+	le := binary.LittleEndian
+	i32 := func(off int) int { return int(int32(le.Uint32(b[off : off+4]))) }
+
+	f.Build, f.Commit = cString(b[12:36]), cString(b[36:52])
+	if ft := le.Uint64(b[52:60]); ft >= filetimeUnixEpoch {
+		t := time.Unix(0, int64(ft-filetimeUnixEpoch)*100).UTC()
+		f.StartedAt = &t
+	}
+	f.Frames, f.DesyncFrame, f.CrashFrame = i32(60), i32(64), i32(68)
+	f.GameID = int64(le.Uint32(b[72:76]))
+	f.EndReason, f.Winner, f.LocalSide = int(b[82]), int(b[83]), int(b[84])
+	for team := range f.Chars {
+		for slot := range f.Chars[team] {
+			f.Chars[team][slot] = i32(90 + (team*3+slot)*4)
+		}
+	}
+	if m := le.Uint64(b[278:286]); m != 0 {
+		f.MatchID = fmt.Sprintf("%016x", m)
+	}
+	return f, nil
+}
+
+// cString returns the bytes of a fixed-size C string before its first NUL.
+func cString(b []byte) string {
+	if n := bytes.IndexByte(b, 0); n >= 0 {
+		b = b[:n]
+	}
+	return string(b)
 }
 
 func firstGroup(re *regexp.Regexp, s string) string {
