@@ -38,6 +38,29 @@ func main() {
 	}
 }
 
+// connectWithRetry calls connect until it succeeds, waiting interval between
+// tries. A freshly started pod cannot reach the database for its first
+// seconds: the node programs this namespace's network-policy chains
+// asynchronously, so the first connection is refused. It returns nil once
+// connect succeeded and ctx.Err() when the context is cancelled.
+func connectWithRetry(ctx context.Context, interval time.Duration, connect func() error) error {
+	for {
+		err := connect()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn("startup: database not reachable yet, retrying", "error", err, "in", interval.String())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
 func runServe() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -46,14 +69,25 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
-	st, err := store.NewPG(ctx, cfg.DatabaseURL)
-	if err != nil {
+	var st *store.PGStore
+	if err := connectWithRetry(ctx, 2*time.Second, func() error {
+		var err error
+		st, err = store.NewPG(ctx, cfg.DatabaseURL)
+		if err != nil {
+			return err
+		}
+		if err := st.Migrate(ctx); err != nil {
+			st.Close()
+			return err
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return err
 	}
 	defer st.Close()
-	if err := st.Migrate(ctx); err != nil {
-		return err
-	}
 	s3c, err := s3.New(ctx, cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
 	if err != nil {
 		return err

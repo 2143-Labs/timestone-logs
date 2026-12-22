@@ -45,6 +45,7 @@ type fakeStore struct {
 	objs     map[string]store.Object
 	crash    map[string]store.CrashFacts
 	session  map[string]store.SessionFacts
+	replay   map[string]store.ReplayFacts
 	analyses []store.Analysis
 	statsErr error
 }
@@ -54,6 +55,7 @@ func newFakeStore() *fakeStore {
 		objs:    make(map[string]store.Object),
 		crash:   make(map[string]store.CrashFacts),
 		session: make(map[string]store.SessionFacts),
+		replay:  make(map[string]store.ReplayFacts),
 	}
 }
 
@@ -132,6 +134,13 @@ func (f *fakeStore) SaveSessionFacts(ctx context.Context, sf store.SessionFacts)
 	return nil
 }
 
+func (f *fakeStore) SaveReplayFacts(ctx context.Context, r store.ReplayFacts) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replay[r.ObjectID] = r
+	return nil
+}
+
 func (f *fakeStore) SaveAnalysis(ctx context.Context, a store.Analysis) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -191,6 +200,13 @@ func (f *fakeStore) GetSessionFacts(ctx context.Context, id string) (store.Sessi
 	defer f.mu.Unlock()
 	sf, ok := f.session[id]
 	return sf, ok, nil
+}
+
+func (f *fakeStore) GetReplayFacts(ctx context.Context, id string) (store.ReplayFacts, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.replay[id]
+	return r, ok, nil
 }
 
 func (f *fakeStore) Stats(ctx context.Context) (store.Stats, error) {
@@ -404,6 +420,74 @@ func TestObjectRendersFacts(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("page lacks %q:\n%s", want, body)
 		}
+	}
+}
+
+func TestReplayObjectRendersFacts(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.seedCrash(t)
+	o := e.st.seed(t, store.Object{
+		Key:  "desync/0.6.107/2026-12-21/0123456789abcdef-g42-7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000006.tsr.gz",
+		Kind: "desync", VersionKey: "0.6.107", InstallID: "7148ca4a7148ca4a7148ca4a7148ca4a",
+		Day: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), LastModified: e.clock.now(),
+		Status: "parsed", SizeBytes: 2048, Gzip: true,
+	})
+	started := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	if err := e.st.SaveReplayFacts(context.Background(), store.ReplayFacts{
+		ObjectID: o.ID, Build: "0.6.107", Commit: "abc1234", StartedAt: &started,
+		Frames: 1800, DesyncFrame: 1234, EndReason: 2, Winner: 255, LocalSide: 1, GameID: 7,
+		MatchID: "0123456789abcdef", Chars: [2][3]int{{1, 21, 30}, {0, 2, 35}},
+	}); err != nil {
+		t.Fatalf("seed facts: %v", err)
+	}
+
+	rec := e.get(t, "/object/"+o.ID, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Ryu/Strider/Hulk vs None/Chun-Li/Dr. Doom", "1800", "desync frame", "1234", "abandoned", "P2",
+		">0123456789abcdef<", "2026-12-21 10:00:00", "/object/" + o.ID + "/raw",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("page lacks %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "/object/"+o.ID+"/text") {
+		t.Fatalf("a replay links to the text view:\n%s", body)
+	}
+
+	rec = e.get(t, "/?kind=desync", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d", rec.Code)
+	}
+	list := rec.Body.String()
+	if n := strings.Count(list, `<tr class="s-`); n != 1 {
+		t.Fatalf("kind=desync: %d rows, want 1:\n%s", n, list)
+	}
+	if strings.Contains(list, "/object/"+o.ID+"/text") || !strings.Contains(list, `value="desync" selected`) {
+		t.Fatalf("kind=desync list:\n%s", list)
+	}
+}
+
+func TestRawServesReplayAsOctetStream(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.srv.s3 = &fakeBucket{body: []byte("TSRP")}
+	o := e.st.seed(t, store.Object{
+		Key:  "crash/0.6.103/2026-12-16/b6f5b35149e936fff43b6a2642496a63-580dabdf-ec5b-4a0d-895b-bf037fda5908.tsr",
+		Kind: "crashreplay", VersionKey: "0.6.103", InstallID: "b6f5b35149e936fff43b6a2642496a63",
+		LastModified: e.clock.now(), Status: "parsed",
+	})
+	rec := e.get(t, "/object/"+o.ID+"/raw", true)
+	if rec.Code != http.StatusOK || rec.Body.String() != "TSRP" {
+		t.Fatalf("status = %d body = %q", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("content type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.HasSuffix(cd, `5908.tsr"`) {
+		t.Fatalf("content disposition = %q", cd)
 	}
 }
 

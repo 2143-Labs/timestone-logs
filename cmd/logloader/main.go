@@ -19,7 +19,7 @@ import (
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
-const usage = "usage: logloader load [--every=0] [--batch=25] [--prefixes=crash/,log/] [--max-list=50000] [--max-object-bytes=4194304]"
+const usage = "usage: logloader load [--every=0] [--batch=25] [--prefixes=crash/,log/,desync/] [--max-list=50000] [--max-object-bytes=4194304]"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -31,7 +31,7 @@ func main() {
 	fs.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
 	every := fs.Duration("every", 0, "loop with this interval; 0 runs one pass")
 	batch := fs.Int("batch", 25, "objects fetched per due query")
-	prefixes := fs.String("prefixes", "crash/,log/", "comma-separated key prefixes to index")
+	prefixes := fs.String("prefixes", "crash/,log/,desync/", "comma-separated key prefixes to index")
 	maxList := fs.Int("max-list", 50000, "fail the pass when a prefix holds more objects")
 	maxObject := fs.Int64("max-object-bytes", 4<<20, "mark larger objects failed (too-large)")
 	_ = fs.Parse(os.Args[2:])

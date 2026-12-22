@@ -1,6 +1,7 @@
-// Package store indexes the crash and session logs that upstream's Worker
-// writes to R2: one row per object, the facts parsed from its body and the
-// analyses run over it, in Postgres (CNPG in the tenant slice).
+// Package store indexes the crash logs, session logs and replays that
+// upstream's Worker writes to R2 under crash/, log/ and desync/: one row per
+// object, the facts parsed from its body and the analyses run over it, in
+// Postgres (CNPG in the tenant slice).
 package store
 
 import (
@@ -22,10 +23,10 @@ const MaxAttempts = 5
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
-// Object is one R2 object under crash/ or log/.
+// Object is one R2 object under crash/, log/ or desync/.
 type Object struct {
 	ID, Bucket, Key, ETag       string
-	Kind, VersionKey, InstallID string // from the key; Kind is "crash" or "log"
+	Kind, VersionKey, InstallID string // from the key; Kind is "crash", "log", "desync" or "crashreplay"
 	Day                         time.Time
 	SizeBytes                   int64
 	LastModified, FirstSeen     time.Time
@@ -50,6 +51,19 @@ type SessionFacts struct {
 	LogicalCores, MemoryMB, LineCount                     int
 	StartedAt                                             *time.Time
 	ErrorLines                                            []string
+}
+
+// ReplayFacts is what the loader reads from a replay's 384-byte TSRP header
+// (upstream UMVC3Hook/code/replay.h; packed, little-endian). Winner is 255
+// when the game had no winner; MatchID is 16 lowercase hex characters, empty
+// when the header's matchId is 0.
+type ReplayFacts struct {
+	ObjectID, Build, Commit, MatchID string
+	StartedAt                        *time.Time // header startTime (FILETIME, 100 ns since 1601), UTC; nil when 0
+	Frames, DesyncFrame, CrashFrame  int
+	EndReason, Winner, LocalSide     int
+	GameID                           int64     // header gameId (uint32); the column is bigint
+	Chars                            [2][3]int // character ids, team then slot
 }
 
 // Analysis is one analyzer's output for one object.
@@ -80,11 +94,13 @@ type Store interface {
 	MarkFailed(ctx context.Context, id, msg string) error
 	SaveCrashFacts(ctx context.Context, f CrashFacts) error
 	SaveSessionFacts(ctx context.Context, f SessionFacts) error
+	SaveReplayFacts(ctx context.Context, f ReplayFacts) error
 	SaveAnalysis(ctx context.Context, a Analysis) error
 	ListObjects(ctx context.Context, f Filter) ([]Object, error)
 	GetObject(ctx context.Context, id string) (Object, error) // ErrNotFound when absent
 	GetCrashFacts(ctx context.Context, id string) (CrashFacts, bool, error)
 	GetSessionFacts(ctx context.Context, id string) (SessionFacts, bool, error)
+	GetReplayFacts(ctx context.Context, id string) (ReplayFacts, bool, error)
 	Stats(ctx context.Context) (Stats, error)
 }
 
@@ -123,7 +139,7 @@ DROP TABLE IF EXISTS uploads;
 CREATE TABLE IF NOT EXISTS objects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   bucket text NOT NULL, key text NOT NULL, etag text NOT NULL DEFAULT '',
-  kind text NOT NULL CHECK (kind IN ('crash','log')),
+  kind text NOT NULL CHECK (kind IN ('crash','log','desync','crashreplay')),
   version_key text NOT NULL DEFAULT '', install_id text NOT NULL DEFAULT '',
   day date NOT NULL, size_bytes bigint NOT NULL DEFAULT 0,
   last_modified timestamptz NOT NULL, first_seen timestamptz NOT NULL DEFAULT now(),
@@ -131,6 +147,8 @@ CREATE TABLE IF NOT EXISTS objects (
   status text NOT NULL DEFAULT 'new' CHECK (status IN ('new','parsed','failed')),
   attempts int NOT NULL DEFAULT 0, last_error text,
   UNIQUE (bucket, key));
+ALTER TABLE objects DROP CONSTRAINT IF EXISTS objects_kind_check;
+ALTER TABLE objects ADD CONSTRAINT objects_kind_check CHECK (kind IN ('crash','log','desync','crashreplay'));
 CREATE INDEX IF NOT EXISTS objects_lm_idx ON objects (last_modified DESC);
 CREATE INDEX IF NOT EXISTS objects_due_idx ON objects (status, last_modified) WHERE status <> 'parsed';
 
@@ -150,6 +168,15 @@ CREATE TABLE IF NOT EXISTS session_facts (
   memory_mb int NOT NULL DEFAULT 0, power_source text NOT NULL DEFAULT '',
   started_at timestamptz, line_count int NOT NULL DEFAULT 0,
   error_lines jsonb NOT NULL DEFAULT '[]');
+
+CREATE TABLE IF NOT EXISTS replay_facts (
+  object_id uuid PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  build text NOT NULL DEFAULT '', commit text NOT NULL DEFAULT '',
+  started_at timestamptz,
+  frames int NOT NULL DEFAULT 0, desync_frame int NOT NULL DEFAULT 0, crash_frame int NOT NULL DEFAULT 0,
+  end_reason int NOT NULL DEFAULT 0, winner int NOT NULL DEFAULT 255, local_side int NOT NULL DEFAULT 0,
+  game_id bigint NOT NULL DEFAULT 0, match_id text NOT NULL DEFAULT '',
+  chars jsonb NOT NULL DEFAULT '[[0,0,0],[0,0,0]]');
 
 CREATE TABLE IF NOT EXISTS analyses (
   object_id uuid NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
@@ -320,6 +347,28 @@ func (s *PGStore) SaveSessionFacts(ctx context.Context, f SessionFacts) error {
 	return nil
 }
 
+// SaveReplayFacts replaces the replay facts of one object.
+func (s *PGStore) SaveReplayFacts(ctx context.Context, f ReplayFacts) error {
+	ch, err := json.Marshal(f.Chars)
+	if err != nil {
+		return fmt.Errorf("store: replay facts: %w", err)
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO replay_facts
+		(object_id, build, commit, started_at, frames, desync_frame, crash_frame, end_reason, winner, local_side, game_id, match_id, chars)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
+		ON CONFLICT (object_id) DO UPDATE SET
+		  build = EXCLUDED.build, commit = EXCLUDED.commit, started_at = EXCLUDED.started_at,
+		  frames = EXCLUDED.frames, desync_frame = EXCLUDED.desync_frame, crash_frame = EXCLUDED.crash_frame,
+		  end_reason = EXCLUDED.end_reason, winner = EXCLUDED.winner, local_side = EXCLUDED.local_side,
+		  game_id = EXCLUDED.game_id, match_id = EXCLUDED.match_id, chars = EXCLUDED.chars`,
+		f.ObjectID, f.Build, f.Commit, f.StartedAt, f.Frames, f.DesyncFrame, f.CrashFrame,
+		f.EndReason, f.Winner, f.LocalSide, f.GameID, f.MatchID, string(ch))
+	if err != nil {
+		return fmt.Errorf("store: replay facts: %w", err)
+	}
+	return nil
+}
+
 // SaveAnalysis replaces one analyzer version's output for one object.
 func (s *PGStore) SaveAnalysis(ctx context.Context, a Analysis) error {
 	out := a.Output
@@ -439,6 +488,29 @@ func (s *PGStore) GetSessionFacts(ctx context.Context, id string) (SessionFacts,
 	}
 	if err := json.Unmarshal(el, &f.ErrorLines); err != nil {
 		return SessionFacts{}, false, fmt.Errorf("store: session facts error lines: %w", err)
+	}
+	return f, true, nil
+}
+
+// GetReplayFacts returns the replay facts of one object, if any.
+func (s *PGStore) GetReplayFacts(ctx context.Context, id string) (ReplayFacts, bool, error) {
+	if !IsUUID(id) {
+		return ReplayFacts{}, false, nil
+	}
+	f := ReplayFacts{ObjectID: id}
+	var ch []byte
+	err := s.pool.QueryRow(ctx, `SELECT build, commit, started_at, frames, desync_frame, crash_frame,
+		end_reason, winner, local_side, game_id, match_id, chars FROM replay_facts WHERE object_id = $1::uuid`, id).
+		Scan(&f.Build, &f.Commit, &f.StartedAt, &f.Frames, &f.DesyncFrame, &f.CrashFrame,
+			&f.EndReason, &f.Winner, &f.LocalSide, &f.GameID, &f.MatchID, &ch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReplayFacts{}, false, nil
+	}
+	if err != nil {
+		return ReplayFacts{}, false, fmt.Errorf("store: replay facts: %w", err)
+	}
+	if err := json.Unmarshal(ch, &f.Chars); err != nil {
+		return ReplayFacts{}, false, fmt.Errorf("store: replay facts chars: %w", err)
 	}
 	return f, true, nil
 }

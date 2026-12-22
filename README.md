@@ -5,11 +5,18 @@ mod uploads through upstream's Cloudflare Worker into Postgres, and a review UI 
 a signed-in admin.
 
 The mod uploads to `logs.hero.rehab` (`tools/log_worker/worker.js` in `tilderain/Timestone`), which
-writes each body to the R2 bucket `timestone-logs` under
-`crash/<version>/<date>/<install>-<uuid>.log[.gz]` or `log/…`. Nothing here receives an upload.
+writes each body to the R2 bucket `timestone-logs`. Nothing here receives an upload. The keys, and
+the `kind` each is indexed as:
+
+| Key | Kind |
+|---|---|
+| `crash/<version>/<date>/<install>-<uuid>[-manual\|-auto].log[.gz]` | `crash` |
+| `log/<version>/<date>/<install>-<uuid>[-manual\|-auto].log[.gz]` | `log` |
+| `crash/<version>/<date>/<install>-<uuid>[-manual\|-auto].tsr[.gz]` | `crashreplay`: the replay of a game that crashed |
+| `desync/<version>/<date>/[<match>-g<game>-]<install>-<uuid>[-manual\|-auto].tsr[.gz]` | `desync`: the replay of a game that desynced |
 
 ```
-logloader load [--every=0]   # index crash/ and log/, parse what is new, record analyses
+logloader load [--every=0]   # index crash/, log/ and desync/, parse what is new, record analyses
 logs serve                   # the admin review UI (and /healthz, /readyz)
 ```
 
@@ -23,10 +30,10 @@ Both run the same image: its `ENTRYPOINT` is `/logs`, so the loader is started w
 | `cmd/logs/main.go` | the review service: config, listeners, shutdown |
 | `cmd/logloader/main.go` | flag parsing, the env contract, one pass or a loop |
 | `internal/loader/ingest.go` | a pass: list → upsert → parse → analyse; key parsing, gunzip |
-| `internal/loader/parse.go` | the crash and session grammars |
+| `internal/loader/parse.go` | the crash and session grammars, the replay header |
 | `internal/loader/analyze.go` | the `rules` analyser and the optional HTTP model |
 | `internal/app` | the review routes, the Pocket ID session, `/readyz` |
-| `internal/store` | `objects`, `crash_facts`, `session_facts`, `analyses` (pgx/v5, CNPG Postgres) |
+| `internal/store` | `objects`, `crash_facts`, `session_facts`, `replay_facts`, `analyses` (pgx/v5, CNPG Postgres) |
 | `internal/s3` | aws-sdk-go-v2 S3 client, path-style, static credentials |
 
 ## Environment
@@ -64,13 +71,14 @@ A missing required variable is a startup error naming every missing one.
 |---|---|---|
 | `--every` | `0` | run one pass and exit; positive loops (`5m` in the tenant) |
 | `--batch` | `25` | objects fetched per due query |
-| `--prefixes` | `crash/,log/` | key prefixes to index |
+| `--prefixes` | `crash/,log/,desync/` | key prefixes to index |
 | `--max-list` | `50000` | a prefix with more objects fails the pass instead of truncating |
 | `--max-object-bytes` | `4194304` | larger objects are marked `too-large` |
 
 In `--every` mode the startup connect is retried every 15 s: a pod created seconds ago cannot reach
 the database yet, because the node programs the tenant's network policy chains asynchronously. A
-one-shot `load` reports that failure instead, which is what a Job wants.
+one-shot `load` reports that failure instead, which is what a Job wants. `logs serve` retries its
+startup connect every 2 s for the same reason.
 
 ## What a pass does
 
@@ -80,8 +88,9 @@ one-shot `load` reports that failure instead, which is what a Job wants.
 2. **Process.** Take due objects (`status <> 'parsed'`, fewer than 5 attempts) until none are left:
    stream the body, gunzip if it starts `1f 8b` (capped at 256 MiB decompressed), parse it line by
    line, save the facts, run every analyser on the first 4096 bytes, then mark the object `parsed`.
-   A failure marks the object `failed` with the reason and the pass continues. An analyser's error
-   is logged and skipped: it never fails the object.
+   A replay only has its header read: it saves `replay_facts` and runs no analyser. A failure marks
+   the object `failed` with the reason and the pass continues. An analyser's error is logged and
+   skipped: it never fails the object.
 
 A changed `etag` sends an object back to `new` with a fresh attempt budget.
 
@@ -96,6 +105,10 @@ people but leaves hex addresses alone, so nothing here depends on a rewritten fi
 A crash body is split at every `=== UMVC3Hook crash`; the last *complete* block wins, with the
 `=== UMVC3Hook crash capture started ===` preamble as the fallback for a run that died while
 writing the full one. A session log never fails on content: an empty body gives zero facts.
+
+A replay is binary: `ParseReplay` reads the 384-byte `ReplayFileHeader` of
+`UMVC3Hook/code/replay.h` (magic `TSRP`) and nothing after it. A shorter body, or one with another
+magic, fails with `no replay header`.
 
 The `rules` analyser records `{"signature":"<module>+0x<OFFSET>","code":…,"top_frame":…}` for a
 crash and `{"error_lines":<n>}` for a log, with score 1.
@@ -121,8 +134,8 @@ skips.
 | Path | What |
 |---|---|
 | `GET /` | the list, newest first, 200 a page; filters `kind`, `day`, `version`, `install` (prefix), `status`; `?before=<RFC3339>` pages back |
-| `GET /object/{id}` | crash facts (code, reason, commit, `module+0xoffset`, backtrace, registers, loaded characters) or session facts, plus every analysis |
-| `GET /object/{id}/raw` | the stored body as an attachment, `application/gzip` when the Worker gzipped it |
+| `GET /object/{id}` | crash facts (code, reason, commit, `module+0xoffset`, backtrace, registers, loaded characters), session facts or replay facts (teams, frames, desync or crash frame, end reason, match), plus every analysis |
+| `GET /object/{id}/raw` | the stored body as an attachment: `application/gzip` when it was stored gzipped, `application/octet-stream` for a plain `.tsr` |
 | `GET /healthz` | liveness, always 200, any Host |
 | `GET /readyz` | `{"db":"ok","s3":"ok","objects":N,"parsed":N,"failed":0}`, 503 only when the database is unreachable |
 
