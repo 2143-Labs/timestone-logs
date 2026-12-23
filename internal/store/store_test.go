@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"maps"
 	"os"
 	"testing"
 	"time"
@@ -95,6 +96,31 @@ func TestMigrateWidensAnExistingKindCheck(t *testing.T) {
 	o.Key, o.Kind = "other/a", "other"
 	if _, _, err := s.UpsertObject(ctx, o); err == nil {
 		t.Fatal("the check accepted an unknown kind")
+	}
+}
+
+func TestKnownETags(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := testObject("crash/a", "other")
+	elsewhere.Bucket = "elsewhere"
+	for _, o := range []Object{testObject("crash/a", "e1"), testObject("crash/b", "e2"), elsewhere} {
+		if _, _, err := s.UpsertObject(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.KnownETags(ctx, "timestone-logs", []string{"crash/a", "crash/b", "crash/missing"})
+	if err != nil {
+		t.Fatalf("KnownETags: %v", err)
+	}
+	if want := map[string]string{"crash/a": "e1", "crash/b": "e2"}; !maps.Equal(got, want) {
+		t.Fatalf("KnownETags = %v, want %v", got, want)
+	}
+	if got, err := s.KnownETags(ctx, "timestone-logs", nil); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("KnownETags(nil) = %v, %v, want an empty map", got, err)
 	}
 }
 

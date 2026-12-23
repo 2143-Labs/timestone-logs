@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -67,6 +68,16 @@ func (f *fakeStore) UpsertObject(_ context.Context, o store.Object) (string, boo
 	f.objs[o.ID] = o
 	f.order = append(f.order, o.ID)
 	return o.ID, true, nil
+}
+
+func (f *fakeStore) KnownETags(_ context.Context, _ string, keys []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, o := range f.objs {
+		if slices.Contains(keys, o.Key) {
+			out[o.Key] = o.ETag
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeStore) Due(_ context.Context, limit int) ([]store.Object, error) {
