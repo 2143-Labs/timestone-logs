@@ -89,6 +89,8 @@ type Stats struct{ Objects, Parsed, Failed int }
 type Store interface {
 	Migrate(ctx context.Context) error
 	UpsertObject(ctx context.Context, o Object) (id string, created bool, err error)
+	// KnownETags returns the stored etag of each of keys that is already indexed.
+	KnownETags(ctx context.Context, bucket string, keys []string) (map[string]string, error)
 	Due(ctx context.Context, limit int) ([]Object, error)
 	MarkParsed(ctx context.Context, id string) error
 	MarkFailed(ctx context.Context, id, msg string) error
@@ -258,6 +260,27 @@ func (s *PGStore) UpsertObject(ctx context.Context, o Object) (string, bool, err
 		return "", false, fmt.Errorf("store: upsert %s: %w", o.Key, err)
 	}
 	return id, created, nil
+}
+
+// KnownETags returns the stored etag of each of keys that is already indexed.
+func (s *PGStore) KnownETags(ctx context.Context, bucket string, keys []string) (map[string]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT key, etag FROM objects WHERE bucket = $1 AND key = ANY($2)`, bucket, keys)
+	if err != nil {
+		return nil, fmt.Errorf("store: known etags: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]string, len(keys))
+	for rows.Next() {
+		var key, etag string
+		if err := rows.Scan(&key, &etag); err != nil {
+			return nil, fmt.Errorf("store: known etags: %w", err)
+		}
+		out[key] = etag
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: known etags: %w", err)
+	}
+	return out, nil
 }
 
 // Due returns objects still to process, oldest first, skipping any that have

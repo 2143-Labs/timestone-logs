@@ -72,7 +72,6 @@ A missing required variable is a startup error naming every missing one.
 | `--every` | `0` | run one pass and exit; positive loops (`5m` in the tenant) |
 | `--batch` | `25` | objects fetched per due query |
 | `--prefixes` | `crash/,log/,desync/` | key prefixes to index |
-| `--max-list` | `50000` | a prefix with more objects fails the pass instead of truncating |
 | `--max-object-bytes` | `4194304` | larger objects are marked `too-large` |
 
 In `--every` mode the startup connect is retried every 15 s: a pod created seconds ago cannot reach
@@ -82,9 +81,9 @@ startup connect every 2 s for the same reason.
 
 ## What a pass does
 
-1. **Index.** `List` each prefix (1000 keys a page, continuation tokens), parse the key, and upsert
-   `objects`. A key that does not match the Worker's layout is logged and skipped — that is how the
-   retired `logs/…` prefix stays out.
+1. **Index.** `List` each prefix (1000 keys a page, continuation tokens), compare each page with the
+   stored etags, and upsert into `objects` only what is new or changed. A key that does not match the
+   Worker's layout is logged and skipped — that is how the retired `logs/…` prefix stays out.
 2. **Process.** Take due objects (`status <> 'parsed'`, fewer than 5 attempts) until none are left:
    stream the body, gunzip if it starts `1f 8b` (capped at 256 MiB decompressed), parse it line by
    line, save the facts, run every analyser on the first 4096 bytes, then mark the object `parsed`.

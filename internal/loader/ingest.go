@@ -184,7 +184,7 @@ func classifyErr(err error) error {
 
 // Bucket is the part of the S3 client the ingestor uses.
 type Bucket interface {
-	List(ctx context.Context, prefix string, max int) ([]s3.Object, error)
+	List(ctx context.Context, prefix string, page func([]s3.Object) error) error
 	Get(ctx context.Context, key string) (io.ReadCloser, int64, error)
 }
 
@@ -195,7 +195,7 @@ type Ingestor struct {
 	Analyzers      []Analyzer
 	Log            *slog.Logger
 	Bucket         string
-	Batch, MaxList int
+	Batch          int
 	MaxObjectBytes int64
 	// MaxDecompressed bounds the plaintext of one body; 0 means maxDecompressed.
 	MaxDecompressed int64
@@ -204,36 +204,50 @@ type Ingestor struct {
 // Run counts one pass.
 type Run struct{ Scanned, Inserted, Updated, Processed, Failed int }
 
-// Pass indexes every object under prefixes, then processes every due object,
-// Batch at a time. A listing or database error ends the pass with an error; a
-// bad object is marked failed and the pass continues.
+// Pass lists every object under prefixes, writes only those that are new or
+// whose etag changed, then processes every due object, Batch at a time. A
+// listing or database error ends the pass with an error, and the pages indexed
+// before it stay indexed; a bad object is marked failed and the pass continues.
 func (i *Ingestor) Pass(ctx context.Context, prefixes []string) (Run, error) {
 	var run Run
 	for _, prefix := range prefixes {
-		objs, err := i.S3.List(ctx, prefix, i.MaxList)
+		err := i.S3.List(ctx, prefix, func(objs []s3.Object) error {
+			keys := make([]string, len(objs))
+			for n, o := range objs {
+				keys[n] = o.Key
+			}
+			known, err := i.Store.KnownETags(ctx, i.Bucket, keys)
+			if err != nil {
+				return err
+			}
+			for _, o := range objs {
+				run.Scanned++
+				if etag, ok := known[o.Key]; ok && etag == o.ETag {
+					continue
+				}
+				kind, version, install, day, err := ParseKey(o.Key)
+				if err != nil {
+					i.Log.Warn("skipping key", "key", o.Key)
+					continue
+				}
+				_, created, err := i.Store.UpsertObject(ctx, store.Object{
+					Bucket: i.Bucket, Key: o.Key, ETag: o.ETag, Kind: kind, VersionKey: version,
+					InstallID: install, Day: day, SizeBytes: o.Size, LastModified: o.LastModified,
+					Gzip: strings.HasSuffix(o.Key, ".gz"),
+				})
+				if err != nil {
+					return err
+				}
+				if created {
+					run.Inserted++
+				} else {
+					run.Updated++
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			return run, err
-		}
-		for _, o := range objs {
-			run.Scanned++
-			kind, version, install, day, err := ParseKey(o.Key)
-			if err != nil {
-				i.Log.Warn("skipping key", "key", o.Key)
-				continue
-			}
-			_, created, err := i.Store.UpsertObject(ctx, store.Object{
-				Bucket: i.Bucket, Key: o.Key, ETag: o.ETag, Kind: kind, VersionKey: version,
-				InstallID: install, Day: day, SizeBytes: o.Size, LastModified: o.LastModified,
-				Gzip: strings.HasSuffix(o.Key, ".gz"),
-			})
-			if err != nil {
-				return run, err
-			}
-			if created {
-				run.Inserted++
-			} else {
-				run.Updated++
-			}
 		}
 	}
 

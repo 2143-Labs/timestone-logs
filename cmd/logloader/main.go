@@ -19,7 +19,7 @@ import (
 	"github.com/2143-Labs/timestone-logs/internal/store"
 )
 
-const usage = "usage: logloader load [--every=0] [--batch=25] [--prefixes=crash/,log/,desync/] [--max-list=50000] [--max-object-bytes=4194304]"
+const usage = "usage: logloader load [--every=0] [--batch=25] [--prefixes=crash/,log/,desync/] [--max-object-bytes=4194304]"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -32,17 +32,16 @@ func main() {
 	every := fs.Duration("every", 0, "loop with this interval; 0 runs one pass")
 	batch := fs.Int("batch", 25, "objects fetched per due query")
 	prefixes := fs.String("prefixes", "crash/,log/,desync/", "comma-separated key prefixes to index")
-	maxList := fs.Int("max-list", 50000, "fail the pass when a prefix holds more objects")
 	maxObject := fs.Int64("max-object-bytes", 4<<20, "mark larger objects failed (too-large)")
 	_ = fs.Parse(os.Args[2:])
 
-	if err := run(*every, *batch, strings.Split(*prefixes, ","), *maxList, *maxObject); err != nil {
+	if err := run(*every, *batch, strings.Split(*prefixes, ","), *maxObject); err != nil {
 		slog.Error("logloader stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(every time.Duration, batch int, prefixes []string, maxList int, maxObject int64) error {
+func run(every time.Duration, batch int, prefixes []string, maxObject int64) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -114,13 +113,14 @@ func run(every time.Duration, batch int, prefixes []string, maxList int, maxObje
 	}
 	ing := &loader.Ingestor{
 		S3: s3c, Store: st, Analyzers: analyzers, Log: slog.Default(), Bucket: bucket,
-		Batch: batch, MaxList: maxList, MaxObjectBytes: maxObject,
+		Batch: batch, MaxObjectBytes: maxObject,
 	}
 
 	pass := func() error {
+		start := time.Now()
 		r, err := ing.Pass(ctx, prefixes)
 		slog.Info("pass", "scanned", r.Scanned, "inserted", r.Inserted, "updated", r.Updated,
-			"processed", r.Processed, "failed", r.Failed)
+			"processed", r.Processed, "failed", r.Failed, "took", time.Since(start).Round(time.Millisecond).String())
 		return err
 	}
 	if every <= 0 {

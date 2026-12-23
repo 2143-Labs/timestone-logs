@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,18 @@ func (f *fakeStore) UpsertObject(ctx context.Context, o store.Object) (string, b
 	}
 	f.objs[o.ID] = o
 	return o.ID, true, nil
+}
+
+func (f *fakeStore) KnownETags(ctx context.Context, bucket string, keys []string) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]string{}
+	for _, o := range f.objs {
+		if o.Bucket == bucket && slices.Contains(keys, o.Key) {
+			out[o.Key] = o.ETag
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeStore) Due(ctx context.Context, limit int) ([]store.Object, error) {
