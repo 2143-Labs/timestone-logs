@@ -2,10 +2,10 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -55,9 +55,17 @@ func TestListPaginates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.List(context.Background(), "crash/", 100)
+	var got []Object
+	var sizes []int
+	err = c.List(context.Background(), "crash/", func(objs []Object) error {
+		got, sizes = append(got, objs...), append(sizes, len(objs))
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("List: %v", err)
+	}
+	if len(sizes) != 2 || sizes[0] != 2 || sizes[1] != 1 {
+		t.Fatalf("page sizes = %v, want [2 1]", sizes)
 	}
 	if len(got) != 3 || got[0].Key != "crash/a" || got[1].Key != "crash/b" || got[2].Key != "crash/c" {
 		t.Fatalf("keys = %+v", got)
@@ -69,7 +77,11 @@ func TestListPaginates(t *testing.T) {
 		t.Fatalf("tokens = %q, want two pages", tokens)
 	}
 
-	if _, err := c.List(context.Background(), "crash/", 1); err == nil || !strings.Contains(err.Error(), "more than 1 objects") {
-		t.Fatalf("List(max=1) err = %v, want the cap error", err)
+	stop := errors.New("stop")
+	if err := c.List(context.Background(), "crash/", func([]Object) error { return stop }); !errors.Is(err, stop) {
+		t.Fatalf("List err = %v, want the callback's error", err)
+	}
+	if len(tokens) != 3 {
+		t.Fatalf("requests = %d, want one more after the callback failed", len(tokens))
 	}
 }

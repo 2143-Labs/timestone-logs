@@ -41,6 +41,7 @@ type fakeStore struct {
 	replay   map[string]store.ReplayFacts
 	analyses []store.Analysis
 	failures map[string]string
+	upserts  int
 }
 
 func newFakeStore() *fakeStore {
@@ -54,11 +55,13 @@ func newFakeStore() *fakeStore {
 func (f *fakeStore) Migrate(context.Context) error { return nil }
 
 func (f *fakeStore) UpsertObject(_ context.Context, o store.Object) (string, bool, error) {
+	f.upserts++
 	for id, old := range f.objs {
 		if old.Key == o.Key {
 			if old.ETag != o.ETag {
 				old.Status, old.Attempts = "new", 0
 			}
+			old.ETag = o.ETag
 			f.objs[id] = old
 			return id, false, nil
 		}
@@ -146,20 +149,34 @@ func (f *fakeStore) GetReplayFacts(context.Context, string) (store.ReplayFacts, 
 }
 func (f *fakeStore) Stats(context.Context) (store.Stats, error) { return store.Stats{}, nil }
 
-// fakeBucket serves a fixed listing and bodies by key.
+// fakeBucket serves a fixed listing and bodies by key. page is the listing's
+// page size; 0 means one page.
 type fakeBucket struct {
 	objs  []s3.Object
 	bodys map[string][]byte
+	page  int
 }
 
-func (b *fakeBucket) List(_ context.Context, prefix string, _ int) ([]s3.Object, error) {
+func (b *fakeBucket) List(_ context.Context, prefix string, page func([]s3.Object) error) error {
 	var out []s3.Object
 	for _, o := range b.objs {
 		if len(o.Key) >= len(prefix) && o.Key[:len(prefix)] == prefix {
 			out = append(out, o)
 		}
 	}
-	return out, nil
+	if len(out) == 0 {
+		return nil
+	}
+	size := b.page
+	if size == 0 {
+		size = len(out)
+	}
+	for objs := range slices.Chunk(out, size) {
+		if err := page(objs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *fakeBucket) Get(_ context.Context, key string) (io.ReadCloser, int64, error) {
@@ -173,7 +190,7 @@ func (b *fakeBucket) Get(_ context.Context, key string) (io.ReadCloser, int64, e
 func newIngestor(st store.Store, b Bucket) *Ingestor {
 	return &Ingestor{
 		S3: b, Store: st, Analyzers: []Analyzer{Rules{}}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Bucket: "timestone-logs", Batch: 25, MaxList: 1000, MaxObjectBytes: 4 << 20,
+		Bucket: "timestone-logs", Batch: 25, MaxObjectBytes: 4 << 20,
 	}
 }
 
@@ -242,8 +259,58 @@ func TestPassIndexesAndProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second pass: %v", err)
 	}
-	if run.Inserted != 0 || run.Processed != 0 || run.Failed != 0 || run.Updated != 2 {
-		t.Fatalf("second pass = %+v", run)
+	if run != (Run{Scanned: 2}) || st.upserts != 2 {
+		t.Fatalf("second pass = %+v, upserts %d, want nothing written", run, st.upserts)
+	}
+}
+
+func TestPassReindexesAChangedObject(t *testing.T) {
+	b := newBucket(t)
+	ing := newIngestor(newFakeStore(), b)
+	ctx := context.Background()
+	prefixes := []string{"crash/", "log/"}
+	if _, err := ing.Pass(ctx, prefixes); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	b.objs[0].ETag = "e1b"
+	if run, err := ing.Pass(ctx, prefixes); err != nil || run != (Run{Scanned: 2, Updated: 1, Processed: 1}) {
+		t.Fatalf("pass after the change = %+v err=%v", run, err)
+	}
+	if run, err := ing.Pass(ctx, prefixes); err != nil || run != (Run{Scanned: 2}) {
+		t.Fatalf("third pass = %+v err=%v", run, err)
+	}
+}
+
+// A failed object keeps its etag, so the listing no longer rewrites it; the
+// due query alone must bring it back.
+func TestPassRetriesAFailedObjectItDidNotRewrite(t *testing.T) {
+	b := newBucket(t)
+	ing := newIngestor(newFakeStore(), b)
+	ctx := context.Background()
+	prefixes := []string{"crash/", "log/"}
+	body := b.bodys[crashKey]
+	delete(b.bodys, crashKey)
+	if run, err := ing.Pass(ctx, prefixes); err != nil || run.Failed != 1 {
+		t.Fatalf("first pass = %+v err=%v", run, err)
+	}
+	b.bodys[crashKey] = body
+	if run, err := ing.Pass(ctx, prefixes); err != nil || run != (Run{Scanned: 2, Processed: 1}) {
+		t.Fatalf("second pass = %+v err=%v", run, err)
+	}
+}
+
+func TestPassIndexesEveryPage(t *testing.T) {
+	b := newBucket(t)
+	// A second log, so that log/ takes two pages.
+	const secondKey = "log/0.6.100/2026-12-13/7148ca4a7148ca4a7148ca4a7148ca4a-6f1c2d3e-0000-4000-8000-000000000005.log"
+	second := b.objs[1]
+	second.Key = secondKey
+	b.objs = append(b.objs, second)
+	b.bodys[secondKey] = b.bodys[sessionKey]
+	b.page = 1
+	run, err := newIngestor(newFakeStore(), b).Pass(context.Background(), []string{"crash/", "log/"})
+	if err != nil || run != (Run{Scanned: 3, Inserted: 3, Processed: 3}) {
+		t.Fatalf("pass = %+v err=%v", run, err)
 	}
 }
 
@@ -480,7 +547,7 @@ func TestPassAgainstPostgres(t *testing.T) {
 
 	// A second pass finds nothing new and processes nothing.
 	run, err = newIngestor(st, newBucket(t)).Pass(ctx, []string{"crash/", "log/"})
-	if err != nil || run.Inserted != 0 || run.Processed != 0 {
+	if err != nil || run.Inserted != 0 || run.Updated != 0 || run.Processed != 0 {
 		t.Fatalf("second pass = %+v err=%v", run, err)
 	}
 }

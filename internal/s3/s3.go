@@ -88,35 +88,37 @@ type Object struct {
 	LastModified time.Time
 }
 
-// List returns every object under prefix, following continuation tokens. It
-// returns an error, never a truncated slice, once more than max objects exist.
-func (c *Client) List(ctx context.Context, prefix string, max int) ([]Object, error) {
-	var out []Object
+// List calls page with each non-empty page (up to 1000 objects) under prefix, in
+// key order. It stops at the first error from the bucket or from page.
+func (c *Client) List(ctx context.Context, prefix string, page func([]Object) error) error {
 	var token *string
 	for {
-		page, err := c.api.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+		out, err := c.api.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
 			Bucket:            aws.String(c.bucket),
 			Prefix:            aws.String(prefix),
 			MaxKeys:           aws.Int32(1000),
 			ContinuationToken: token,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("s3: list %s: %w", prefix, err)
+			return fmt.Errorf("s3: list %s: %w", prefix, err)
 		}
-		for _, o := range page.Contents {
-			if len(out) == max {
-				return nil, fmt.Errorf("s3: more than %d objects under %q", max, prefix)
-			}
+		objs := make([]Object, 0, len(out.Contents))
+		for _, o := range out.Contents {
 			obj := Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size), ETag: strings.Trim(aws.ToString(o.ETag), "\"")}
 			if o.LastModified != nil {
 				obj.LastModified = *o.LastModified
 			}
-			out = append(out, obj)
+			objs = append(objs, obj)
 		}
-		if !aws.ToBool(page.IsTruncated) || page.NextContinuationToken == nil {
-			return out, nil
+		if len(objs) > 0 {
+			if err := page(objs); err != nil {
+				return err
+			}
 		}
-		token = page.NextContinuationToken
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			return nil
+		}
+		token = out.NextContinuationToken
 	}
 }
 
