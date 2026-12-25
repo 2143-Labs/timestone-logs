@@ -1,0 +1,81 @@
+# Builds the logs image for every push to main and every same-repo PR, pushing
+# by full sha and by sha7, which is the tag the tenant manifest pins. On main it
+# also pushes the git tag build-<sha7>.
+name: image
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+concurrency:
+  group: "image-${{ github.ref }}"
+  cancel-in-progress: false
+jobs:
+  image:
+    # A fork's code must not run on the self-hosted runner.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, nixos]
+    timeout-minutes: 30
+    # Hand the job an OIDC token for OpenBao.
+    enable-openid-connect: true
+    env:
+      # On a PR, build and tag the head commit, not the merge commit.
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      IMAGE: registry.timestone.cloud.2143.me/timestone-logs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Log in to OpenBao with this job's Forgejo OIDC token, read the push
+      # credentials from kv/registry, and log Docker in. Each role accepts one
+      # repository and one subject, by numeric ids: main for a push
+      # (repo:2143-Labs-34/timestone-logs-136:ref:refs/heads/main), pull_request
+      # for a PR. Every job here runs as the same user, so the login goes into a
+      # job-private DOCKER_CONFIG, which the last step removes.
+      - name: Log in to the tenant registry through OpenBao
+        env:
+          BAO: https://bao.cloud.2143.me/v1/t-timestone
+          ROLE: ${{ github.event_name == 'pull_request' && 'timestone-logs-pr' || 'timestone-logs-main' }}
+          AUD: https://bao.cloud.2143.me
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"; mkdir -p "$DOCKER_CONFIG"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          jwt=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -er .value)
+          echo "::add-mask::$jwt"
+          tok=$(jq -n --arg role "$ROLE" --arg jwt "$jwt" '{role: $role, jwt: $jwt}' |
+            curl -sSf -X POST --data @- "$BAO/auth/forgejo-actions/login" | jq -er .auth.client_token)
+          echo "::add-mask::$tok"
+          reg=$(curl -sSf -H "X-Vault-Token: $tok" "$BAO/kv/data/registry")
+          pass=$(jq -er .data.data.pushPassword <<<"$reg")
+          echo "::add-mask::$pass"
+          docker login "$(jq -r .data.data.registry <<<"$reg")" \
+            -u "$(jq -r .data.data.pushUser <<<"$reg")" --password-stdin <<<"$pass"
+          curl -sSf -X POST -H "X-Vault-Token: $tok" "$BAO/auth/token/revoke-self" >/dev/null
+      # Two tags for one image. The full sha is the immutable handle; the seven
+      # characters are what the platform's image bumper writes into the tenant
+      # manifest (platform/image-bumper/bump.sh derives sha7 from main and waits
+      # for refs/tags/build-<sha7>). Publishing only the full sha would let the
+      # bumper point the tenant at a tag that does not exist.
+      - name: Build and push
+        run: |
+          set -euo pipefail
+          docker build --pull -t "$IMAGE:$SHA" -t "$IMAGE:${SHA::7}" .
+          docker push "$IMAGE:$SHA"
+          docker push "$IMAGE:${SHA::7}"
+      # The bumper reads this tag from the GitHub mirror, within 5 minutes.
+      - name: Tag the build
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          tag="build-${SHA::7}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "tag $tag already exists"
+            exit 0
+          fi
+          git tag -f "$tag" "$SHA"
+          git push origin "refs/tags/$tag"
+      - name: Remove the registry login
+        if: always()
+        run: '[ -z "${DOCKER_CONFIG:-}" ] || rm -rf "$DOCKER_CONFIG"'
